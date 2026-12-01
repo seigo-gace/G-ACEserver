@@ -210,7 +210,7 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
                  result_dir, lock_path, receive_delivery, target_error,
                  execute=execute_request, now_fn=None, verify_delivery=None,
                  validate_transport_request=None, reset_marker=None,
-                 reset_receipt_dir=None, target_config=None):
+                 reset_receipt_dir=None, target_config=None, accepted_runtime=None):
     """Build a fixed-route handler around the shared authenticated ledger."""
     class Handler(BaseHTTPRequestHandler):
         server_version = "gace-gserver-terminal-host/1"
@@ -228,6 +228,7 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
                 self.send_header("x-gace-accepted", "true")
             self.end_headers()
             self.wfile.write(data)
+            self.wfile.flush()
 
         def do_GET(self):
             if self.path != HEALTH_PATH:
@@ -239,6 +240,25 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
             if self.path != RECEIVER_PATH:
                 self.send_json(404, {"ok": False, "error": "NOT_FOUND"})
                 return
+            accepted_id = None
+
+            def acknowledge(value):
+                nonlocal accepted_id
+                if (not isinstance(value, dict) or set(value) != {"request_id", "state"}
+                        or not REQUEST_ID.fullmatch(str(value.get("request_id", "")))
+                        or value.get("state") not in ("RUNNING", "COMPLETED")):
+                    raise HostBoundaryError("ACCEPTANCE_RECEIPT_INVALID")
+                # Even a broken socket must not cause a second response or
+                # turn an already-durable execution into another command.
+                accepted_id = value["request_id"]
+                self.send_json(202, {"ok": True, **value}, accepted=True)
+
+            def failure(status, code):
+                if accepted_id is not None:
+                    print("GSERVER_ACCEPTED_DELIVERY_REQUIRES_READBACK " + accepted_id, flush=True)
+                    return
+                self.send_json(status, {"ok": False, "error": code})
+
             try:
                 try:
                     length = int(self.headers.get("content-length") or "")
@@ -279,32 +299,37 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
                 report = lambda record: send_result(
                     record, endpoint=result_endpoint, delivery_key=result_key,
                     now=now_fn() if now_fn else None)
+                accepted_options = ({"runtime": accepted_runtime, "on_accepted": acknowledge}
+                                    if accepted_runtime is not None else {})
                 result = receive_delivery(
                     headers, body, contract=contract, delivery_key=request_key,
                     root=root, result_dir=result_dir, lock_path=lock_path,
                     execute=execute, preflight=validate_request, report=report,
-                    now=now_fn() if now_fn else None,
+                    now=now_fn() if now_fn else None, **accepted_options,
                 )
-                self.send_json(200, {"ok": True, "request_id": result["request_id"],
-                                     "state": result["state"]}, accepted=True)
+                if accepted_id is None:
+                    if accepted_runtime is not None:
+                        raise HostBoundaryError("DURABLE_ACCEPTANCE_NOT_RETURNED")
+                    self.send_json(200, {"ok": True, "request_id": result["request_id"],
+                                         "state": result["state"]}, accepted=True)
             except HostBoundaryError as exc:
-                self.send_json(exc.status, {"ok": False, "error": exc.code})
+                failure(exc.status, exc.code)
             except target_error as exc:
                 code = str(exc)
                 status = 503 if code in {
                     "GSERVER_HOST_NOT_ADMITTED", "GSERVER_RESULT_SINK_UNAVAILABLE",
                     "GSERVER_EXECUTION_OUTCOME_UNKNOWN",
-                } else 409 if code == "GSERVER_REQUEST_REPLAY_CONFLICT" else 422
-                self.send_json(status, {"ok": False, "error": code})
+                } else 429 if code == "GSERVER_COMMAND_BUSY" else 409 if code == "GSERVER_REQUEST_REPLAY_CONFLICT" else 422
+                failure(status, code)
             except Exception as exc:
                 # Shared delivery authentication errors expose only their fixed
                 # code/status; every other failure remains a retryable boundary.
                 code = getattr(exc, "code", None)
                 status = getattr(exc, "status", None)
                 if isinstance(code, str) and isinstance(status, int):
-                    self.send_json(status, {"ok": False, "error": code})
+                    failure(status, code)
                 else:
-                    self.send_json(503, {"ok": False, "error": "GSERVER_DELIVERY_RETRYABLE"})
+                    failure(503, "GSERVER_DELIVERY_RETRYABLE")
 
     return Handler
 
@@ -330,6 +355,14 @@ def main():
     state = DEFAULT_STATE
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(state, 0o700)
+    # This is the existing process's result-only publisher; no new listener
+    # or credential. Fail closed when the paired common source is absent.
+    try:
+        from servercore_gserver_target import AcceptedResultPublisher
+    except ImportError as exc:
+        raise SystemExit("SERVER_CORE_ACCEPTANCE_CONTRACT_UNAVAILABLE") from exc
+    publisher = AcceptedResultPublisher(state / "results", lambda record: send_result(
+        record, endpoint=args.result_endpoint, delivery_key=result_key))
     server = ThreadingHTTPServer((args.host, args.port), make_handler(
         contract=contract, request_key=request_key, result_key=result_key,
         result_endpoint=args.result_endpoint, root=DEFAULT_ROOT,
@@ -339,11 +372,13 @@ def main():
         validate_transport_request=validate_transport_request,
         target_config=target_config,
         reset_marker=state / "reset-mode.json",
-        reset_receipt_dir=state / "reset-skipped"))
+        reset_receipt_dir=state / "reset-skipped", accepted_runtime=publisher))
     try:
+        publisher.start()
         server.serve_forever()
     finally:
         server.server_close()
+        publisher.close()
 
 
 if __name__ == "__main__":
