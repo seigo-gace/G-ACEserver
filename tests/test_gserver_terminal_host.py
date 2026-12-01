@@ -121,6 +121,54 @@ class TerminalHostTests(unittest.TestCase):
         self.assertEqual(calls[0][2]["delivery_key"], b"request-key")
         self.assertEqual(returned[0]["body"]["request_id"], REQUEST_ID)
 
+    def test_accepted_mode_returns_202_before_execution_finishes(self):
+        endpoint, returned = self.result_server()
+        runtime = object()
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+        def receive(_headers, _body, **kwargs):
+            try:
+                self.assertIs(kwargs["runtime"], runtime)
+                kwargs["on_accepted"]({"request_id": REQUEST_ID, "state": "RUNNING"})
+                entered.set()
+                if not release.wait(4):
+                    raise AssertionError("client waited for execution")
+                return {"request_id": REQUEST_ID, "state": "PASS"}
+            finally:
+                done.set()
+        port = self.host_server(receive, endpoint, accepted_runtime=runtime)
+        try:
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                client.request("POST", terminal.RECEIVER_PATH, b"{}", {"content-type": "application/json"})
+                response = client.getresponse()
+                self.assertEqual(response.status, 202)
+                self.assertEqual(response.getheader("x-gace-accepted"), "true")
+                self.assertEqual(json.loads(response.read()),
+                    {"ok": True, "request_id": REQUEST_ID, "state": "RUNNING"})
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(done.is_set())
+            finally:
+                client.close()
+        finally:
+            release.set()
+        self.assertTrue(done.wait(3))
+        self.assertEqual(returned, [])
+
+    def test_accepted_mode_busy_is_throttle_without_acceptance(self):
+        endpoint, _ = self.result_server()
+        def receive(*_args, **_kwargs):
+            raise TargetError("GSERVER_COMMAND_BUSY")
+        port = self.host_server(receive, endpoint, accepted_runtime=object())
+        status, body = self.post_host(port)
+        self.assertEqual((status, body), (429, {"ok": False, "error": "GSERVER_COMMAND_BUSY"}))
+
+    def test_accepted_mode_never_claims_success_without_durable_callback(self):
+        endpoint, _ = self.result_server()
+        port = self.host_server(lambda *a, **k: {"request_id": REQUEST_ID, "state": "PASS"},
+                                endpoint, accepted_runtime=object())
+        status, body = self.post_host(port)
+        self.assertEqual((status, body["error"]), (503, "DURABLE_ACCEPTANCE_NOT_RETURNED"))
+
     def test_listener_never_reports_success_when_result_sink_rejects(self):
         endpoint, _ = self.result_server(status=503, response={"ok": False})
 

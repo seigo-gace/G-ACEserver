@@ -12,6 +12,17 @@ Implement the Bot local runtime and existing TGserver ZERO connection first; Dev
 
 ## GitHub Project repository Terminal
 
+The common Terminal acceptance/result-separation contract is maintained in
+[G-ACE-inc/server-core](https://github.com/G-ACE-inc/server-core/pull/385).
+The existing Gserver HTTP adapter returns 202 with the existing acceptance
+header only after the common owner durably claims a live execution. That
+receipt is not command success. Busy new requests are 429 (Gateway queue
+retains them); completed results are reported by the same Host process using
+the existing signed Result Sink route. No new listener, credential or service
+is added. Paired common source and Gserver runtime activation, followed by
+actual long-command verification, are required before claiming production
+acceptance.
+
 The shared Gserver ServerTerminal accepts a `project_context.repository` from GitHub
 Project #1. The caller checks the Project item using its existing GitHub access. The
 admitted Gserver Host reuses a checkout by verified origin or clones a missing
