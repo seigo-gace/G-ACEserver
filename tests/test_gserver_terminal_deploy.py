@@ -10,6 +10,9 @@ class TerminalDeployContractTests(unittest.TestCase):
         unit = (ROOT / "deploy" / "gserver-terminal-host.service").read_text(encoding="utf-8")
         env = (ROOT / "deploy" / "gserver-terminal-host.env.example").read_text(encoding="utf-8")
         self.assertIn("--host 127.0.0.1", unit)
+        self.assertIn("StartLimitIntervalSec=0", unit)
+        self.assertIn("Restart=always", unit)
+        self.assertIn("RestartSec=15", unit)
         self.assertIn("Environment=HOME=/home/gace", unit)
         self.assertIn("GSERVER_TERMINAL_COMMAND_TIMEOUT_SECONDS=3600", unit)
         for artificial_denial in ("NoNewPrivileges=true", "ProtectSystem=strict",

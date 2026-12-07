@@ -27,6 +27,11 @@ class WindowsF01BootContract(unittest.TestCase):
         for token in forbidden:
             self.assertNotIn(token, self.body)
 
+    def test_reports_boot_trigger_and_failure_policy_without_arguments_or_credentials(self):
+        for marker in ("logonType", "triggers", "restartCount", "restartInterval", "executionTimeLimit", "startWhenAvailable", "disallowStartIfOnBatteries", "stopIfGoingOnBatteries", "runOnlyIfIdle", "multipleInstances", "lastTaskResult", "WINDOWS_BOOT_ID="):
+            self.assertIn(marker, self.body)
+        self.assertNotIn("arguments = $args", self.body.lower())
+
     def test_reports_not_verified_recovery(self):
         self.assertIn("WINDOWS_REBOOT_RECOVERY=NOT_VERIFIED", self.body)
         self.assertIn("WSL_DIRECT_SCHEDULED_TASK_COUNT=", self.body)

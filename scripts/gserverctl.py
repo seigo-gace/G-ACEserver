@@ -24,7 +24,7 @@ LOOPBACK_PORT = 18765
 STORAGE_DRIVE = Path("/mnt/g")
 STORAGE_HOST = STORAGE_DRIVE / "GserverStorage"
 
-def prepare_storage(drive=STORAGE_DRIVE):
+def prepare_storage(drive=STORAGE_DRIVE, *, create=True):
     """Make only the dedicated data subtree, without following existing links."""
     if not os.path.ismount(drive):
         raise ValueError("G drive not mounted; refusing storage activation")
@@ -32,10 +32,11 @@ def prepare_storage(drive=STORAGE_DRIVE):
     device = os.fstat(fd).st_dev
     try:
         for component in ("GserverStorage", "files"):
-            try:
-                os.mkdir(component, mode=0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
+            if create:
+                try:
+                    os.mkdir(component, mode=0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
             child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             if os.fstat(child).st_dev != device:
                 os.close(child)
@@ -180,6 +181,10 @@ class Controller:
 
     def compose(self, image, args, access="isolated", storage=False):
         snapshot = self.bundle(image, access=access, storage=storage)
+        if storage and args and args[0] in ("up", "start", "restart"):
+            # Existing releases must not bind a fallback directory on the Linux disk.
+            # Recovery must never create storage directories; explicit enable-storage owns creation.
+            prepare_storage(create=False)
         # Image is literal in the snapshot: sudo environment filtering is irrelevant.
         return self.run(["compose", "--project-name", self.project, "--env-file", "/dev/null",
                          "--project-directory", str(self.state), "-f", str(snapshot), *args])

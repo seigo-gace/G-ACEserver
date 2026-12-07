@@ -19,7 +19,7 @@ from pathlib import Path
 import audit_f01_wsl_boot
 
 
-SCHEMA = "gserver.f01-reboot-evidence.v1"
+SCHEMA = "gserver.f01-reboot-evidence.v2"
 DEFAULT_EVIDENCE = (
     Path.home() / ".local" / "state" / "gserver" / "verification" / "f01-reboot-before.json"
 )
@@ -37,8 +37,9 @@ def _run(command: list[str], timeout: int = 15) -> subprocess.CompletedProcess[s
 
 
 def windows_boot_id() -> str:
+    native = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
     command = [
-        "powershell.exe",
+        str(native) if native.is_file() else "powershell.exe",
         "-NoLogo",
         "-NoProfile",
         "-NonInteractive",
@@ -90,7 +91,11 @@ def core_health() -> dict:
             status = response.status
     except Exception as exc:  # urllib exposes several transport exception types
         return {"reachable": False, "error": type(exc).__name__}
-    valid = status == 200 and '"status":"ok"' in body.replace(" ", "")
+    try:
+        value = json.loads(body)
+    except ValueError:
+        value = None
+    valid = status == 200 and isinstance(value, dict) and value.get("status") == "ok"
     return {"reachable": valid, "http_status": status}
 
 
@@ -109,6 +114,77 @@ def core_storage_recovery() -> dict:
         and result.get("owner_storage") == "PASS"
         and result.get("sqlite_quick_check") == "PASS"
     )}
+
+
+def container_inventory() -> dict:
+    """Private, read-only inventory; never collect environment or credentials."""
+    command = audit_f01_wsl_boot.docker_cmd()
+    try:
+        result = _run(command + ["ps", "-a", "--format", "{{.Names}}"], timeout=10)
+        names = result.stdout.splitlines()
+        if result.returncode or not names or len(names) != len(set(names)):
+            return {}
+        template = '{{.Name}}|{{.Image}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.RestartPolicy.Name}}'
+        result = _run(command + ["inspect", "--format", template, *names], timeout=15)
+        if result.returncode:
+            return {}
+        out = {}
+        for line in result.stdout.splitlines():
+            name, image, state, health, policy = line.split("|")
+            name = name.removeprefix("/")
+            if name in out or name not in names:
+                return {}
+            out[name] = {"image": image, "state": state, "health": health, "restart": policy}
+        return out if set(out) == set(names) else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+
+
+def baseline_ready(snapshot: dict) -> bool:
+    inventory = snapshot.get("containers")
+    core = snapshot.get("core_container", {})
+    return (
+        isinstance(inventory, dict) and bool(inventory)
+        and CORE_CONTAINER in inventory
+        and inventory[CORE_CONTAINER].get("state") == "running"
+        and core.get("present") is True and core.get("state") == "running"
+        and core.get("health") == "healthy"
+        and snapshot.get("core_health", {}).get("reachable") is True
+        and snapshot.get("core_storage_recovery", {}).get("verified") is True
+        and snapshot.get("wsl_audit", {}).get("f01_partial_wsl_layer") == "PASS"
+        and all(row.get("state") in ("running", "exited", "created")
+                and row.get("health") != "unhealthy" for row in inventory.values())
+    )
+
+
+def evidence_time(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            raise ValueError()
+        return parsed
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise EvidenceError("EVIDENCE_TIMESTAMP_INVALID") from exc
+
+
+def compare_inventory(before: dict, after: dict) -> dict:
+    old, new = before.get("containers", {}), after.get("containers", {})
+    if not old or not new:
+        return {"inventory_complete": False, "running_recovered": False,
+                "stopped_preserved": False, "images_preserved": False,
+                "healthchecks_missing": [], "all_docker_healthchecks_pass": False}
+    complete = set(old) == set(new)
+    running = [name for name, row in old.items() if row.get("state") == "running"]
+    stopped = [name for name in old if name not in running]
+    missing = sorted(name for name in running if new.get(name, {}).get("health") == "none")
+    return {
+        "inventory_complete": complete,
+        "running_recovered": bool(running) and all(new.get(n, {}).get("state") == "running" for n in running),
+        "stopped_preserved": all(new.get(n, {}).get("state") == old[n].get("state") for n in stopped),
+        "images_preserved": complete and all(new[n].get("image") == old[n].get("image") for n in old),
+        "healthchecks_missing": missing,
+        "all_docker_healthchecks_pass": bool(running) and all(new.get(n, {}).get("health") == "healthy" for n in running),
+    }
 
 
 def capture_snapshot() -> dict:
@@ -134,6 +210,7 @@ def capture_snapshot() -> dict:
         "core_container": container,
         "core_health": health,
         "core_storage_recovery": storage,
+        "containers": container_inventory(),
     }
 
 
@@ -163,16 +240,25 @@ def load_evidence(path: Path) -> dict:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EvidenceError("BEFORE_EVIDENCE_INVALID") from exc
-    if payload.get("schema") != SCHEMA:
+    if not isinstance(payload, dict) or payload.get("schema") != SCHEMA:
         raise EvidenceError("BEFORE_EVIDENCE_SCHEMA_MISMATCH")
     for key in ("windows_boot_id", "wsl_boot_id", "captured_at_utc"):
         if not isinstance(payload.get(key), str) or not payload[key]:
             raise EvidenceError("BEFORE_EVIDENCE_INCOMPLETE")
+    if not baseline_ready(payload):
+        raise EvidenceError("BEFORE_BASELINE_NOT_READY")
+    evidence_time(payload["captured_at_utc"])
+    evidence_time(payload["windows_boot_id"])
     return payload
 
 
 def compare(before: dict, after: dict) -> dict:
-    windows_changed = before["windows_boot_id"] != after["windows_boot_id"]
+    old_boot = evidence_time(before["windows_boot_id"])
+    new_boot = evidence_time(after["windows_boot_id"])
+    before_time = evidence_time(before["captured_at_utc"])
+    after_time = evidence_time(after["captured_at_utc"])
+    chronological = old_boot <= before_time < new_boot <= after_time
+    windows_changed = old_boot != new_boot
     wsl_changed = before["wsl_boot_id"] != after["wsl_boot_id"]
     stack_running = after["wsl_audit"]["f01_partial_wsl_layer"] == "PASS"
     container_ready = (
@@ -180,9 +266,14 @@ def compare(before: dict, after: dict) -> dict:
         and after["core_container"].get("health") == "healthy"
     )
     health_ready = after["core_health"].get("reachable") is True
-    partial = windows_changed and wsl_changed and stack_running and container_ready and health_ready
+    baseline = baseline_ready(before)
+    inventory = compare_inventory(before, after)
+    partial = baseline and chronological and windows_changed and wsl_changed and stack_running and container_ready and health_ready
     storage_ready = after.get("core_storage_recovery", {}).get("verified") is True
     return {
+        "baseline_ready": baseline,
+        "boot_chronology_valid": chronological,
+        **inventory,
         "windows_boot_changed": windows_changed,
         "wsl_boot_changed": wsl_changed,
         "docker_stack_recovered": stack_running,
@@ -223,6 +314,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.action == "capture":
             snapshot = capture_snapshot()
+            if not baseline_ready(snapshot):
+                raise EvidenceError("BEFORE_BASELINE_NOT_READY")
+            if evidence_time(snapshot["windows_boot_id"]) > evidence_time(snapshot["captured_at_utc"]):
+                raise EvidenceError("EVIDENCE_TIMESTAMP_INVALID")
             write_private_json(args.evidence, snapshot)
             return emit(
                 {

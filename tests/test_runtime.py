@@ -550,6 +550,26 @@ class LifecycleTests(unittest.TestCase):
             self.controller.action('disable-storage')
             self.assertEqual(self.controller.load(), {'current': self.old, 'access': 'loopback'})
 
+    def test_storage_start_checks_real_mount_before_docker(self):
+        self.controller.bundle(self.old, create=True, access='loopback', storage=True)
+        with patch.object(ctl, 'prepare_storage', side_effect=ValueError('mount missing')) as guard, \
+                patch.object(self.controller, 'run') as run:
+            for action in ('up', 'start', 'restart'):
+                with self.assertRaises(ValueError):
+                    self.controller.compose(self.old, [action], 'loopback', True)
+            guard.assert_called_with(create=False)
+            run.assert_not_called()
+            self.controller.compose(self.old, ['stop'], 'loopback', True)
+            run.assert_called_once()
+
+    def test_storage_recovery_never_creates_missing_directories(self):
+        root = Path(self.temp.name) / 'missing-subtree-drive'
+        root.mkdir()
+        with patch.object(ctl.os.path, 'ismount', return_value=True):
+            with self.assertRaises(FileNotFoundError):
+                ctl.prepare_storage(root, create=False)
+        self.assertEqual(list(root.iterdir()), [])
+
     def test_storage_prevents_accidental_local_isolation(self):
         self.controller.save({'current': self.old, 'access': 'loopback', 'storage': True})
         with self.assertRaises(ValueError):
