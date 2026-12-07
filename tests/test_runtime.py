@@ -562,6 +562,20 @@ class LifecycleTests(unittest.TestCase):
             self.controller.compose(self.old, ['stop'], 'loopback', True)
             run.assert_called_once()
 
+    def test_g_drive_source_refuses_wrong_drive_or_fallback_filesystem(self):
+        for source, fstype, expected in (
+            ("G:\\", "9p", True), ("G:", "drvfs", True),
+            ("F:\\", "9p", False), ("/dev/sdd", "ext4", False),
+            ("G:\\[/other]", "9p", False),
+        ):
+            payload = {"filesystems": [{"target": "/mnt/g", "source": source, "fstype": fstype}]}
+            with patch.object(ctl.subprocess, "run", return_value=ctl.subprocess.CompletedProcess([], 0, json.dumps(payload), "")):
+                if expected:
+                    ctl.require_g_drive_source(ctl.STORAGE_DRIVE)
+                else:
+                    with self.assertRaisesRegex(ValueError, "expected Windows G drive"):
+                        ctl.require_g_drive_source(ctl.STORAGE_DRIVE)
+
     def test_storage_recovery_never_creates_missing_directories(self):
         root = Path(self.temp.name) / 'missing-subtree-drive'
         root.mkdir()

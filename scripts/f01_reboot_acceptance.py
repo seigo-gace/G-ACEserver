@@ -86,7 +86,8 @@ def core_container() -> dict:
 def core_health() -> dict:
     request = urllib.request.Request(CORE_HEALTH_URL, headers={"User-Agent": "gserver-f01-audit/1"})
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=5) as response:
             body = response.read(4096).decode("utf-8", errors="replace")
             status = response.status
     except Exception as exc:  # urllib exposes several transport exception types
@@ -140,11 +141,24 @@ def container_inventory() -> dict:
         return {}
 
 
+def valid_inventory(inventory) -> bool:
+    return (isinstance(inventory, dict) and bool(inventory)
+            and all(isinstance(name, str) and bool(name)
+                    and isinstance(row, dict) and isinstance(row.get("image"), str)
+                    and bool(row["image"]) and row.get("state") in
+                    ("running", "exited", "created", "restarting", "paused", "dead", "removing")
+                    and row.get("health") in ("none", "healthy", "unhealthy", "starting")
+                    for name, row in inventory.items()))
+
+
 def baseline_ready(snapshot: dict) -> bool:
+    if not isinstance(snapshot, dict) or any(not isinstance(snapshot.get(key), dict)
+            for key in ("core_container", "core_health", "core_storage_recovery", "wsl_audit")):
+        return False
     inventory = snapshot.get("containers")
     core = snapshot.get("core_container", {})
     return (
-        isinstance(inventory, dict) and bool(inventory)
+        valid_inventory(inventory)
         and CORE_CONTAINER in inventory
         and inventory[CORE_CONTAINER].get("state") == "running"
         and core.get("present") is True and core.get("state") == "running"
@@ -153,7 +167,7 @@ def baseline_ready(snapshot: dict) -> bool:
         and snapshot.get("core_storage_recovery", {}).get("verified") is True
         and snapshot.get("wsl_audit", {}).get("f01_partial_wsl_layer") == "PASS"
         and all(row.get("state") in ("running", "exited", "created")
-                and row.get("health") != "unhealthy" for row in inventory.values())
+                and row.get("health") not in ("unhealthy", "starting") for row in inventory.values())
     )
 
 
@@ -169,7 +183,7 @@ def evidence_time(value: str) -> datetime:
 
 def compare_inventory(before: dict, after: dict) -> dict:
     old, new = before.get("containers", {}), after.get("containers", {})
-    if not old or not new:
+    if not valid_inventory(old) or not valid_inventory(new):
         return {"inventory_complete": False, "running_recovered": False,
                 "stopped_preserved": False, "images_preserved": False,
                 "healthchecks_missing": [], "all_docker_healthchecks_pass": False}
@@ -188,6 +202,7 @@ def compare_inventory(before: dict, after: dict) -> dict:
 
 
 def capture_snapshot() -> dict:
+    win_before, wsl_before = windows_boot_id(), wsl_boot_id()
     audit = audit_f01_wsl_boot.audit()
     container = core_container()
     health = core_health()
@@ -197,11 +212,14 @@ def capture_snapshot() -> dict:
             and container.get("health") == "healthy"
             and health.get("reachable") is True):
         storage = core_storage_recovery()
+    inventory = container_inventory()
+    if win_before != windows_boot_id() or wsl_before != wsl_boot_id():
+        raise EvidenceError("BOOT_CHANGED_DURING_OBSERVATION")
     return {
         "schema": SCHEMA,
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
-        "windows_boot_id": windows_boot_id(),
-        "wsl_boot_id": wsl_boot_id(),
+        "windows_boot_id": win_before,
+        "wsl_boot_id": wsl_before,
         "wsl_audit": {
             "wsl_systemd_boot_configured": audit["wsl_systemd_boot_configured"],
             "docker_stack_running": audit["docker_stack_running"],
@@ -210,7 +228,7 @@ def capture_snapshot() -> dict:
         "core_container": container,
         "core_health": health,
         "core_storage_recovery": storage,
-        "containers": container_inventory(),
+        "containers": inventory,
     }
 
 
@@ -270,6 +288,9 @@ def compare(before: dict, after: dict) -> dict:
     inventory = compare_inventory(before, after)
     partial = baseline and chronological and windows_changed and wsl_changed and stack_running and container_ready and health_ready
     storage_ready = after.get("core_storage_recovery", {}).get("verified") is True
+    local_ready = partial and storage_ready and all(inventory[key] for key in (
+        "inventory_complete", "running_recovered", "stopped_preserved", "images_preserved",
+        "all_docker_healthchecks_pass"))
     return {
         "baseline_ready": baseline,
         "boot_chronology_valid": chronological,
@@ -281,7 +302,7 @@ def compare(before: dict, after: dict) -> dict:
         "gserver_health_recovered": health_ready,
         "authenticated_storage_recovered": storage_ready,
         "windows_wsl_core_recovery": "PASS" if partial else "NOT_VERIFIED",
-        "local_reboot_recovery": "PASS" if partial and storage_ready else "NOT_VERIFIED",
+        "local_reboot_recovery": "PASS" if local_ready else "NOT_VERIFIED",
         # This WSL-side command can itself cause WSL launch. It cannot prove an
         # unattended Windows boot, external ingress or the complete service set.
         "windows_autostart_to_wsl": "NOT_VERIFIED",

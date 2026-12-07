@@ -136,6 +136,7 @@ class F01RebootAcceptanceTests(unittest.TestCase):
         self.assertFalse(result["running_recovered"])
         self.assertFalse(result["stopped_preserved"])
         self.assertFalse(result["all_docker_healthchecks_pass"])
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
 
     def test_no_healthcheck_is_not_health_pass(self):
         before, after = snapshot(), snapshot("win-b", "wsl-b")
@@ -145,6 +146,19 @@ class F01RebootAcceptanceTests(unittest.TestCase):
         self.assertTrue(result["running_recovered"])
         self.assertEqual(result["healthchecks_missing"], ["app"])
         self.assertFalse(result["all_docker_healthchecks_pass"])
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_malformed_inventory_cannot_pass_or_crash(self):
+        before, after = snapshot(), snapshot("win-b", "wsl-b")
+        before["containers"][reboot.CORE_CONTAINER] = None
+        self.assertFalse(reboot.baseline_ready(before))
+        result = reboot.compare(before, after)
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_starting_health_not_a_healthy_baseline(self):
+        before = snapshot()
+        before["containers"]["app"] = {"state": "running", "image": "app-image", "health": "starting"}
+        self.assertFalse(reboot.baseline_ready(before))
 
 
 if __name__ == "__main__":

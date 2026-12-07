@@ -65,7 +65,12 @@ def create_exclusive(path, value):
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temp, path, follow_symlinks=False)
-        sync_dir(path.parent)
+        try:
+            sync_dir(path.parent)
+        except OSError:
+            # Exclusive link is ours; never leave an untracked partial install.
+            path.unlink()
+            raise
     finally:
         os.unlink(temp)
 

@@ -25,8 +25,12 @@ if ($AuditOnly) {
 $delay = 15
 while ($true) {
     $started = [DateTime]::UtcNow
-    & $wsl --distribution $Distribution --exec /bin/sleep infinity 2>&1 | Out-Null
-    $code = $LASTEXITCODE
+    try {
+        & $wsl --distribution $Distribution --exec /bin/sleep infinity 2>&1 | Out-Null
+        $code = $LASTEXITCODE
+    } catch {
+        $code = -1
+    }
     $elapsed = ([DateTime]::UtcNow - $started).TotalSeconds
     Write-Output ('GSERVER_WSL_KEEPALIVE_EXIT=' + $code + ';ELAPSED_SECONDS=' + [int]$elapsed)
     if ($elapsed -ge 120) { $delay = 15 }
