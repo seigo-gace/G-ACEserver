@@ -29,15 +29,49 @@ def snapshot(windows="win-a", wsl="wsl-a", ready=True):
             "health": "healthy" if ready else "unhealthy",
         },
         "core_health": {"reachable": ready, "http_status": 200 if ready else 503},
+        "core_storage_recovery": {"verified": ready},
     }
 
 
 class F01RebootAcceptanceTests(unittest.TestCase):
-    def test_compare_passes_only_after_both_boots_change_and_runtime_recovers(self):
+    def test_local_recovery_never_claims_unattended_full_recovery(self):
         result = reboot.compare(snapshot(), snapshot("win-b", "wsl-b"))
-        self.assertEqual(result["windows_reboot_recovery"], "PASS")
+        self.assertEqual(result["windows_wsl_core_recovery"], "PASS")
+        self.assertEqual(result["local_reboot_recovery"], "PASS")
+        self.assertEqual(result["windows_reboot_recovery"], "NOT_VERIFIED")
         self.assertEqual(result["windows_autostart_to_wsl"], "NOT_VERIFIED")
-        self.assertEqual(result["verify"], "PASS")
+        self.assertEqual(result["external_service_recovery"], "NOT_VERIFIED")
+        self.assertEqual(result["verify"], "FAIL")
+
+    def test_missing_or_failed_storage_is_not_local_recovery(self):
+        for storage in (None, {"verified": False}):
+            after = snapshot("win-b", "wsl-b")
+            if storage is None:
+                del after["core_storage_recovery"]
+            else:
+                after["core_storage_recovery"] = storage
+            result = reboot.compare(snapshot(), after)
+            self.assertEqual(result["windows_wsl_core_recovery"], "PASS")
+            self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+            self.assertEqual(result["verify"], "FAIL")
+
+    def test_storage_probe_requires_authenticated_and_sqlite_success(self):
+        import subprocess
+        payload = {"current_recovery_checks": "PASS", "owner_storage": "PASS", "sqlite_quick_check": "PASS"}
+        for exit_code, value, expected in (
+            (0, payload, True),
+            (1, payload, False),
+            (0, {"current_recovery_checks": "PASS"}, False),
+            (0, [], False),
+        ):
+            with patch.object(reboot, "_run", return_value=subprocess.CompletedProcess([], exit_code, json.dumps(value), "")) as run:
+                self.assertEqual(reboot.core_storage_recovery()["verified"], expected)
+                self.assertTrue(run.call_args.args[0][-1].endswith("gserver_recovery_check.py"))
+
+    def test_storage_probe_timeout_fails_closed(self):
+        import subprocess
+        with patch.object(reboot, "_run", side_effect=subprocess.TimeoutExpired([], 45)):
+            self.assertFalse(reboot.core_storage_recovery()["verified"])
 
     def test_compare_rejects_same_windows_boot(self):
         result = reboot.compare(snapshot(), snapshot("win-a", "wsl-b"))

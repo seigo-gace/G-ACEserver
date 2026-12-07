@@ -48,3 +48,7 @@ The packaged smoke now invokes `smoke_gserver_controller.py` to exercise the act
 - S3–S7: authorized storage file operations and drive identity, existing KB migration, actual TGS contracts, backup/restore, Bot choice, monitoring and final PC E2E.
 
 No Contabo changes, Windows settings, existing services, original drives or secrets were modified.
+
+### Reboot acceptance distinction (2026-12-07 proposed source correction)
+
+The existing WSL-side `f01_reboot_acceptance.py compare` can itself launch WSL. A changed Windows/WSL boot ID, healthy Docker/Core and local HTTP establish only `WINDOWS_WSL_CORE_RECOVERY`. The existing `gserver_recovery_check.py` authenticated Storage/SQLite read-only probe must additionally pass for `LOCAL_REBOOT_RECOVERY`. Missing/failed evidence is not a local recovery pass. The WSL-side comparison intentionally leaves `WINDOWS_REBOOT_RECOVERY`, unattended Windows-to-WSL launch and external services NOT_VERIFIED, with nonzero comparison exit, until independent Windows-side and external observations exist. Snapshot capture still reports its own successful capture, not recovery. No new startup service or privileged operation is installed by this change. Existing scheduled task, systemd and container startup ownership and real reboot tests remain S2-04/S7-02.

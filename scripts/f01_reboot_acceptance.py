@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import urllib.request
 from datetime import datetime, timezone
@@ -93,8 +94,33 @@ def core_health() -> dict:
     return {"reachable": valid, "http_status": status}
 
 
+def core_storage_recovery() -> dict:
+    """Reuse the existing authenticated Storage/SQLite read-only check."""
+    try:
+        proc = _run([sys.executable, "-B", str(Path(__file__).with_name("gserver_recovery_check.py"))], timeout=45)
+        result = json.loads(proc.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {"verified": False}
+    if not isinstance(result, dict):
+        return {"verified": False}
+    return {"verified": (
+        proc.returncode == 0
+        and result.get("current_recovery_checks") == "PASS"
+        and result.get("owner_storage") == "PASS"
+        and result.get("sqlite_quick_check") == "PASS"
+    )}
+
+
 def capture_snapshot() -> dict:
     audit = audit_f01_wsl_boot.audit()
+    container = core_container()
+    health = core_health()
+    storage = {"verified": False}
+    if (audit["f01_partial_wsl_layer"] == "PASS"
+            and container.get("state") == "running"
+            and container.get("health") == "healthy"
+            and health.get("reachable") is True):
+        storage = core_storage_recovery()
     return {
         "schema": SCHEMA,
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -105,8 +131,9 @@ def capture_snapshot() -> dict:
             "docker_stack_running": audit["docker_stack_running"],
             "f01_partial_wsl_layer": audit["f01_partial_wsl_layer"],
         },
-        "core_container": core_container(),
-        "core_health": core_health(),
+        "core_container": container,
+        "core_health": health,
+        "core_storage_recovery": storage,
     }
 
 
@@ -153,17 +180,23 @@ def compare(before: dict, after: dict) -> dict:
         and after["core_container"].get("health") == "healthy"
     )
     health_ready = after["core_health"].get("reachable") is True
-    accepted = windows_changed and wsl_changed and stack_running and container_ready and health_ready
+    partial = windows_changed and wsl_changed and stack_running and container_ready and health_ready
+    storage_ready = after.get("core_storage_recovery", {}).get("verified") is True
     return {
         "windows_boot_changed": windows_changed,
         "wsl_boot_changed": wsl_changed,
         "docker_stack_recovered": stack_running,
         "gserver_container_recovered": container_ready,
         "gserver_health_recovered": health_ready,
-        "windows_reboot_recovery": "PASS" if accepted else "NOT_VERIFIED",
-        # Running this comparison may itself start WSL, so it cannot prove automatic launch.
+        "authenticated_storage_recovered": storage_ready,
+        "windows_wsl_core_recovery": "PASS" if partial else "NOT_VERIFIED",
+        "local_reboot_recovery": "PASS" if partial and storage_ready else "NOT_VERIFIED",
+        # This WSL-side command can itself cause WSL launch. It cannot prove an
+        # unattended Windows boot, external ingress or the complete service set.
         "windows_autostart_to_wsl": "NOT_VERIFIED",
-        "verify": "PASS" if accepted else "FAIL",
+        "external_service_recovery": "NOT_VERIFIED",
+        "windows_reboot_recovery": "NOT_VERIFIED",
+        "verify": "FAIL",
     }
 
 
