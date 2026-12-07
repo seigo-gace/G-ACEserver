@@ -18,6 +18,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Standalone runtime test import and regression
+        run: python3 -B -m unittest discover -s tests -p test_runtime.py -q
       - name: Full Gserver Python source regression
         run: python3 -B -m unittest discover -s tests -p 'test_*.py' -q
       - name: Docker Core smoke (isolated localhost; no published ports)
