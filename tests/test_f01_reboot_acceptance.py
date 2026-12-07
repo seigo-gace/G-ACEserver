@@ -13,10 +13,11 @@ import f01_reboot_acceptance as reboot
 
 
 def snapshot(windows="win-a", wsl="wsl-a", ready=True):
+    boot = "2026-11-05T00:00:00+00:00" if windows == "win-a" else "2026-11-05T01:00:00+00:00"
     return {
         "schema": reboot.SCHEMA,
-        "captured_at_utc": "2026-11-05T00:00:00+00:00",
-        "windows_boot_id": windows,
+        "captured_at_utc": "2026-11-05T00:10:00+00:00" if windows == "win-a" else "2026-11-05T01:10:00+00:00",
+        "windows_boot_id": boot,
         "wsl_boot_id": wsl,
         "wsl_audit": {
             "wsl_systemd_boot_configured": True,
@@ -29,15 +30,50 @@ def snapshot(windows="win-a", wsl="wsl-a", ready=True):
             "health": "healthy" if ready else "unhealthy",
         },
         "core_health": {"reachable": ready, "http_status": 200 if ready else 503},
+        "core_storage_recovery": {"verified": ready},
+        "containers": {reboot.CORE_CONTAINER: {"image": "sha256:fixture", "state": "running" if ready else "exited", "health": "healthy" if ready else "unhealthy", "restart": "unless-stopped"}},
     }
 
 
 class F01RebootAcceptanceTests(unittest.TestCase):
-    def test_compare_passes_only_after_both_boots_change_and_runtime_recovers(self):
+    def test_local_recovery_never_claims_unattended_full_recovery(self):
         result = reboot.compare(snapshot(), snapshot("win-b", "wsl-b"))
-        self.assertEqual(result["windows_reboot_recovery"], "PASS")
+        self.assertEqual(result["windows_wsl_core_recovery"], "PASS")
+        self.assertEqual(result["local_reboot_recovery"], "PASS")
+        self.assertEqual(result["windows_reboot_recovery"], "NOT_VERIFIED")
         self.assertEqual(result["windows_autostart_to_wsl"], "NOT_VERIFIED")
-        self.assertEqual(result["verify"], "PASS")
+        self.assertEqual(result["external_service_recovery"], "NOT_VERIFIED")
+        self.assertEqual(result["verify"], "FAIL")
+
+    def test_missing_or_failed_storage_is_not_local_recovery(self):
+        for storage in (None, {"verified": False}):
+            after = snapshot("win-b", "wsl-b")
+            if storage is None:
+                del after["core_storage_recovery"]
+            else:
+                after["core_storage_recovery"] = storage
+            result = reboot.compare(snapshot(), after)
+            self.assertEqual(result["windows_wsl_core_recovery"], "PASS")
+            self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+            self.assertEqual(result["verify"], "FAIL")
+
+    def test_storage_probe_requires_authenticated_and_sqlite_success(self):
+        import subprocess
+        payload = {"current_recovery_checks": "PASS", "owner_storage": "PASS", "sqlite_quick_check": "PASS"}
+        for exit_code, value, expected in (
+            (0, payload, True),
+            (1, payload, False),
+            (0, {"current_recovery_checks": "PASS"}, False),
+            (0, [], False),
+        ):
+            with patch.object(reboot, "_run", return_value=subprocess.CompletedProcess([], exit_code, json.dumps(value), "")) as run:
+                self.assertEqual(reboot.core_storage_recovery()["verified"], expected)
+                self.assertTrue(run.call_args.args[0][-1].endswith("gserver_recovery_check.py"))
+
+    def test_storage_probe_timeout_fails_closed(self):
+        import subprocess
+        with patch.object(reboot, "_run", side_effect=subprocess.TimeoutExpired([], 45)):
+            self.assertFalse(reboot.core_storage_recovery()["verified"])
 
     def test_compare_rejects_same_windows_boot(self):
         result = reboot.compare(snapshot(), snapshot("win-a", "wsl-b"))
@@ -72,7 +108,57 @@ class F01RebootAcceptanceTests(unittest.TestCase):
                 code = reboot.main(["capture", "--evidence", str(path)])
             payload = reboot.load_evidence(path)
         self.assertEqual(code, 0)
-        self.assertEqual(payload["windows_boot_id"], "win-a")
+        self.assertEqual(payload["windows_boot_id"], snapshot()["windows_boot_id"])
+
+    def test_invalid_baseline_does_not_overwrite_previous_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "private" / "before.json"
+            reboot.write_private_json(path, snapshot())
+            original = path.read_bytes()
+            with patch.object(reboot, "capture_snapshot", return_value=snapshot(ready=False)):
+                self.assertEqual(reboot.main(["capture", "--evidence", str(path)]), 1)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_stale_or_reversed_boot_chronology_rejected(self):
+        after = snapshot("win-b", "wsl-b")
+        after["captured_at_utc"] = "2026-11-05T00:05:00+00:00"
+        result = reboot.compare(snapshot(), after)
+        self.assertFalse(result["boot_chronology_valid"])
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_inventory_detects_missing_app_and_unexpected_start(self):
+        before, after = snapshot(), snapshot("win-b", "wsl-b")
+        before["containers"]["app"] = {"state": "running", "image": "app-image", "health": "none"}
+        before["containers"]["maintenance"] = {"state": "exited", "image": "tool-image", "health": "none"}
+        after["containers"]["maintenance"] = {"state": "running", "image": "tool-image", "health": "none"}
+        result = reboot.compare(before, after)
+        self.assertFalse(result["inventory_complete"])
+        self.assertFalse(result["running_recovered"])
+        self.assertFalse(result["stopped_preserved"])
+        self.assertFalse(result["all_docker_healthchecks_pass"])
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_no_healthcheck_is_not_health_pass(self):
+        before, after = snapshot(), snapshot("win-b", "wsl-b")
+        for row in (before, after):
+            row["containers"]["app"] = {"state": "running", "image": "app-image", "health": "none"}
+        result = reboot.compare(before, after)
+        self.assertTrue(result["running_recovered"])
+        self.assertEqual(result["healthchecks_missing"], ["app"])
+        self.assertFalse(result["all_docker_healthchecks_pass"])
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_malformed_inventory_cannot_pass_or_crash(self):
+        before, after = snapshot(), snapshot("win-b", "wsl-b")
+        before["containers"][reboot.CORE_CONTAINER] = None
+        self.assertFalse(reboot.baseline_ready(before))
+        result = reboot.compare(before, after)
+        self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
+
+    def test_starting_health_not_a_healthy_baseline(self):
+        before = snapshot()
+        before["containers"]["app"] = {"state": "running", "image": "app-image", "health": "starting"}
+        self.assertFalse(reboot.baseline_ready(before))
 
 
 if __name__ == "__main__":
