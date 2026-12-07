@@ -14,6 +14,7 @@ import urllib.error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'app'))
+sys.path.insert(0, str(ROOT / 'scripts'))
 TMP = tempfile.TemporaryDirectory()
 os.environ["GSERVER_LOG_DIR"] = TMP.name
 spec = importlib.util.spec_from_file_location("gserver", ROOT / "app/gserver.py")
