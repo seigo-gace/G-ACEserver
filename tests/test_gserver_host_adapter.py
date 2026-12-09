@@ -80,6 +80,57 @@ class GserverHostAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(adapter.HostAdapterError, "TRANSPORT_CHANGED"):
             adapter.execute_request(dict(self.request, command="printf changed"), self.root)
 
+    def test_full_unicode_fixture_both_streams(self):
+        command = r"""python3 -B - <<'GACE_CU40_OUTPUT'
+import sys
+for name, stream in (("stdout",sys.stdout.buffer),("stderr",sys.stderr.buffer)):
+    for i in range(65536):
+        stream.write((f"CU40 {name} {i:06d} 日本語 漢字 🙂 あいうえお\n").encode("utf-8"))
+    stream.write((f"CU40 {name} END\n").encode("utf-8"))
+    stream.flush()
+GACE_CU40_OUTPUT
+"""
+        value = dict(self.request, command=command,
+                     command_sha256=hashlib.sha256(command.encode()).hexdigest())
+        result = adapter.execute_request(value, self.root)
+        self.assertEqual(result["state"], "PASS")
+        for name, digest in (("stdout", "5d588bdd36d68d8d0f329c0da56b3ad3ba974cb8e4872a35089a7f7aaae507e5"),
+                             ("stderr", "d37a78ee76c16a4cf4c40b3d3dd5d57e33dd09cc44616bafac2e9fef1325749f")):
+            raw = result[name].encode("utf-8")
+            self.assertEqual(len(raw), 3735568)
+            self.assertEqual(len(result[name]), 2228240)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+            self.assertEqual(result[name + "_sha256"], digest)
+            self.assertTrue(result[name].endswith(f"CU40 {name} END\n"))
+            self.assertEqual(result["output_capture"][name],
+                             {"source_bytes": len(raw), "source_sha256": digest, "source_truncated": False})
+
+    def test_timeout_keeps_actual_stderr_and_stdout(self):
+        from unittest.mock import patch
+        with patch.object(adapter.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=self.sha + "\n", stderr=""),
+            subprocess.TimeoutExpired("cmd", 1, output=b"partial out", stderr=b"partial err"),
+        ]):
+            result = adapter.execute_request(self.request, self.root)
+        self.assertEqual(result["exit_code"], 124)
+        self.assertEqual(result["stdout"], "partial out")
+        self.assertEqual(result["stderr"], "partial err")
+        self.assertTrue(result["output_capture"]["stdout"]["source_truncated"])
+        self.assertTrue(result["output_capture"]["stderr"]["source_truncated"])
+
+    def test_invalid_utf8_and_resource_limit_never_claim_complete(self):
+        import base64
+        from unittest.mock import patch
+        text, evidence = adapter.capture_stream(b"\xff")
+        self.assertEqual(text, "\ufffd")
+        self.assertTrue(evidence["source_truncated"])
+        self.assertEqual(base64.b64decode(evidence["raw_base64"]), b"\xff")
+        with patch.object(adapter, "MAX_STORED_STREAM_BYTES", 8), patch.object(adapter, "MAX_OUTPUT", 4):
+            text, evidence = adapter.capture_stream(b"0123456789")
+        self.assertEqual(text, "0123")
+        self.assertEqual(evidence["source_bytes"], 10)
+        self.assertTrue(evidence["source_truncated"])
+
     def test_no_docker_or_fixed_command_surface(self):
         source = (ROOT / "scripts/gserver_host_adapter.py").read_text()
         self.assertNotIn("docker.sock", source)
