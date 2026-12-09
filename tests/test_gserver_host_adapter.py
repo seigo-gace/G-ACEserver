@@ -83,7 +83,7 @@ class GserverHostAdapterTests(unittest.TestCase):
             adapter.execute_request(dict(self.request, command="printf changed"), self.root)
 
     def test_full_unicode_fixture_both_streams(self):
-        command = """python3 -B - <<'GACE_CU40_OUTPUT'
+        command = r"""python3 -B - <<'GACE_CU40_OUTPUT'
 import sys
 for name, stream in (("stdout",sys.stdout.buffer),("stderr",sys.stderr.buffer)):
     for i in range(65536):
@@ -91,7 +91,7 @@ for name, stream in (("stdout",sys.stdout.buffer),("stderr",sys.stderr.buffer)):
     stream.write((f"CU40 {name} END\n").encode("utf-8"))
     stream.flush()
 GACE_CU40_OUTPUT
-""".replace('お\n','お\\n').replace('END\n','END\\n')
+"""
         value = dict(self.request, command=command,
                      command_sha256=hashlib.sha256(command.encode()).hexdigest())
         result = adapter.execute_request(value, self.root)
