@@ -7,6 +7,7 @@ An authenticated owner-side Receiver may call ``execute_request`` after it has
 verified the Gateway signature and target. Production activation is a separate
 Host/Gateway admission gate.
 """
+import base64
 import hashlib
 import os
 import pwd
@@ -19,7 +20,9 @@ COMMAND_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 REQUEST_ID = re.compile(r"^req_[0-9a-f]{24}$")
 REPOSITORY = "seigo-gace/G-ACEserver"
 TARGET = "gserver"
-MAX_OUTPUT = 262144
+MAX_OUTPUT = 262144  # fallback preview only on an explicit source-limit failure
+# Existing private ZIP verifier's per-stream resource boundary.
+MAX_STORED_STREAM_BYTES = 512 * 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 3600
 MAX_TIMEOUT_SECONDS = 21600
 
@@ -100,6 +103,21 @@ def validate_request(request, root):
     return host_sha
 
 
+def capture_stream(raw, *, timed_out=False):
+    """Keep actual output in the existing protected completed-result ledger."""
+    raw = raw or b""
+    limited = len(raw) > MAX_STORED_STREAM_BYTES
+    retained = raw[:MAX_OUTPUT] if limited else raw
+    text = retained.decode("utf-8", errors="replace")
+    exact = text.encode("utf-8") == retained
+    evidence = {"source_bytes": len(raw), "source_sha256": hashlib.sha256(raw).hexdigest(),
+                "source_truncated": limited or not exact or timed_out}
+    # Preserve non-UTF-8 originals privately; the text ZIP must not claim byte equality.
+    if not limited and not exact:
+        evidence["raw_base64"] = base64.b64encode(raw).decode("ascii")
+    return text, evidence
+
+
 def execute_request(request, root):
     """Run one already-admitted common command and return bounded evidence."""
     root = Path(root).resolve(strict=True)
@@ -110,18 +128,18 @@ def execute_request(request, root):
             capture_output=True, text=False, timeout=command_timeout(), check=False,
             env=command_environment(), close_fds=True,
         )
-        stdout = completed.stdout[:MAX_OUTPUT]
-        stderr = completed.stderr[:MAX_OUTPUT]
+        stdout = completed.stdout
+        stderr = completed.stderr
+        timed_out = False
         state = "PASS" if completed.returncode == 0 else "FAIL"
         code = completed.returncode if 0 <= completed.returncode <= 255 else 1
     except subprocess.TimeoutExpired as exc:
-        stdout = (exc.stdout or b"")[:MAX_OUTPUT] if isinstance(exc.stdout, bytes) else b""
-        stderr = b"GSERVER_COMMAND_TIMEOUT"
+        stdout = exc.stdout or b""
+        stderr = exc.stderr or b""
+        timed_out = True
         state, code = "FAIL", 124
-    # Hash the exact UTF-8 text returned on the wire, including replacement of
-    # non-UTF-8 command output. Consumers can independently verify these bytes.
-    stdout_text = stdout.decode("utf-8", errors="replace")
-    stderr_text = stderr.decode("utf-8", errors="replace")
+    stdout_text, stdout_capture = capture_stream(stdout, timed_out=timed_out)
+    stderr_text, stderr_capture = capture_stream(stderr, timed_out=timed_out)
     result = {
         "request_id": request["id"], "host_target": TARGET, "repository": REPOSITORY,
         "repo_sha": request["repo_sha"], "host_sha": host_sha, "state": state,
@@ -130,5 +148,6 @@ def execute_request(request, root):
         "exit_code": code, "stdout_sha256": hashlib.sha256(stdout_text.encode()).hexdigest(),
         "stderr_sha256": hashlib.sha256(stderr_text.encode()).hexdigest(),
         "stdout": stdout_text, "stderr": stderr_text,
+        "output_capture": {"stdout": stdout_capture, "stderr": stderr_capture},
     }
     return result
