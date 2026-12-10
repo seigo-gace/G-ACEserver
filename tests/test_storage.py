@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'app'))
-from storage import Storage, StorageUnavailable, InvalidPath, byte_range
+from storage import Storage, StorageUnavailable, InvalidPath, byte_range, verified_g_drive_bind
 
 
 class StorageTests(unittest.TestCase):
@@ -21,6 +21,23 @@ class StorageTests(unittest.TestCase):
         self.mount_check = patch('storage.os.path.ismount', return_value=True)
         self.mount_check.start()
         self.addCleanup(self.mount_check.stop)
+
+    def test_production_g_drive_guard(self):
+        actual = r"1027 1349 0:71 /GserverStorage /mnt/g ro,noatime - 9p G:\134 rw,aname=drvfs;path=G:\;uid=1000"
+        fdinfo = "mnt_id:\t1027\n"
+        self.assertTrue(verified_g_drive_bind(1, actual, fdinfo))
+        for wrong in (actual.replace("9p", "ext4"), actual.replace(r"G:\134", r"F:\134"),
+                      actual.replace("/GserverStorage", "/"), actual.replace("ro,noatime", "rw,noatime"),
+                      actual.replace("aname=drvfs", "aname=other"), ""):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(verified_g_drive_bind(1, wrong, fdinfo))
+        self.assertFalse(verified_g_drive_bind(1, actual, "mnt_id: 999\n"))
+        self.assertFalse(verified_g_drive_bind(1, actual+"\n"+actual, fdinfo))
+        strict = Storage(str(self.mount), str(self.root), require_g_drive=True)
+        with patch('storage.verified_g_drive_bind', return_value=False), self.assertRaises(StorageUnavailable):
+            strict.listing()
+        with patch('storage.verified_g_drive_bind', return_value=True):
+            self.assertEqual(strict.listing()['entries'], [])
 
     def test_sorted_bounded_pages(self):
         for name in ['c', 'a', 'b']:

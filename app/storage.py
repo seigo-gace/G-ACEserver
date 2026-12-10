@@ -54,8 +54,40 @@ def byte_range(value, size):
     return start, stop
 
 
+def verified_g_drive_bind(fd, mountinfo=None, fdinfo=None):
+    """Match the actual opened directory's mount ID, not merely ismount().
+    A local ext4 fallback or wrong drive letter must never authorize storage.
+    The WSL production bind has a DrvFs source and the exact dedicated subtree.
+    """
+    try:
+        if mountinfo is None:
+            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+        if fdinfo is None:
+            fdinfo = Path(f"/proc/self/fdinfo/{fd}").read_text(encoding="utf-8")
+        ids = [line.split(":", 1)[1].strip() for line in fdinfo.splitlines()
+               if line.startswith("mnt_id:")]
+        if len(ids) != 1:
+            return False
+        matches = [line.split() for line in mountinfo.splitlines()
+                   if line.split() and line.split()[0] == ids[0]]
+        if len(matches) != 1:
+            return False
+        row = matches[0]
+        separator = row.index("-")
+        if separator < 6 or len(row) < separator + 4:
+            return False
+        fs, source, superopts = row[separator+1:separator+4]
+        source = source.replace(r"\134", "\\").replace("\\", "/").rstrip("/").casefold()
+        return (row[3] == "/GserverStorage" and row[4] == "/mnt/g"
+                and "ro" in row[5].split(",") and fs in ("9p", "drvfs")
+                and source == "g:" and (fs == "drvfs" or "aname=drvfs;" in superopts))
+    except (OSError, ValueError, IndexError, TypeError):
+        return False
+
+
 class Storage:
-    def __init__(self, mount, root):
+    def __init__(self, mount, root, *, require_g_drive=False):
+        self.require_g_drive = require_g_drive
         self.mount = Path(mount)
         self.root = Path(root)
         if not self.mount.is_absolute() or not self.root.is_absolute():
@@ -79,6 +111,8 @@ class Storage:
                 if not os.path.ismount(self.mount):
                     raise StorageUnavailable()
                 fd = os.open(self.mount, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                if self.require_g_drive and not verified_g_drive_bind(fd):
+                    raise StorageUnavailable()
                 info = os.fstat(fd)
                 identity = (info.st_dev, info.st_ino)
                 with self.lock:

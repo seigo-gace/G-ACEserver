@@ -14,7 +14,12 @@ class WindowsKeepaliveContract(unittest.TestCase):
 
     def test_foreground_bounded_retry_not_another_task_or_shutdown(self):
         body = SCRIPT.read_text()
-        self.assertIn("--distribution $Distribution --exec /bin/sleep infinity", body)
+        self.assertIn("--exec /bin/sleep infinity", body)
+        self.assertIn("Save-Observation 'before_launch'", body)
+        self.assertIn("Save-Observation 'after_launch'", body)
+        self.assertIn('$lastStopped -ge 2', body)
+        self.assertIn("Save-Observation 'before_client_retry'", body)
+        self.assertIn('$readySamples -ge 2', body)
         self.assertIn("Start-Sleep -Seconds $delay", body)
         self.assertIn("[Math]::Min(120", body)
         for forbidden in ("Register-ScheduledTask", "Set-ScheduledTask", "--shutdown", "--terminate", "sudo", "Stop-Process"):
