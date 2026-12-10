@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9_.-]{1,128}$')][string]$Distribution,
-    [switch]$Apply
+    [switch]$Apply,
+    [ValidateSet('Password','S4U')][string]$LogonMode='Password'
 )
 $ErrorActionPreference = 'Stop'
 $name = 'Gserver-F01-Boot'
@@ -48,16 +49,32 @@ foreach ($file in $sourceNames) {
 if (-not $Apply) { return }
 if (-not $admin) { throw 'OWNER_ELEVATION_REQUIRED' }
 if ($policy -eq 'Restricted' -or $policy -eq 'Undefined') { throw 'EXISTING_EXECUTION_POLICY_BLOCKS_SCRIPT' }
-# Never use SYSTEM or another user's SID, or assume S4U has the required access.
-# Windows Task Scheduler stores the credential; it is not logged or written here.
-$credential = Get-Credential -UserName $identity.Name -Message 'Authorize the existing Ubuntu owner for the Gserver startup task.'
-if ($null -eq $credential) { throw 'OWNER_CREDENTIAL_REQUIRED' }
+# Never use SYSTEM, another user's SID or an elevated task principal.
+# S4U is a standard limited Task Scheduler logon mode, but must first pass
+# the same-owner, no-trigger local capability probe. No rights are granted.
+$credential = $null
+if ($LogonMode -eq 'Password') {
+    $credential = Get-Credential -UserName $identity.Name -Message 'Existing WINDOWS account password (not a Gserver password).'
+    if ($null -eq $credential) { throw 'OWNER_CREDENTIAL_REQUIRED' }
+} else {
+    $probe = Join-Path $PSScriptRoot 'windows_f01_probe_s4u.ps1'
+    $output = @(& $probe -Distribution $Distribution)
+    $json = @($output | Where-Object {$_ -is [string] -and $_.StartsWith('{')})
+    if ($json.Count -ne 1 -or $output -notcontains 'S4U_PROBE_CLEANUP=PASS') {throw 'S4U_CAPABILITY_PROBE_INCOMPLETE'}
+    $capability=$json[0]|ConvertFrom-Json
+    if ($capability.s4u_owner_probe -ne $true -or $capability.noninteractive_session -ne $true -or
+        $capability.production_task_registered -ne $false) {throw 'S4U_CAPABILITY_NOT_ESTABLISHED'}
+    # Local current-state evidence does not prove pre-login cold startup.
+    Write-Host 'S4U_CURRENT_LOCAL_CAPABILITY=PASS;COLD_BOOT=NOT_VERIFIED'
+}
 function Resolve-AccountSid([string]$Account) {
     if ($Account -match '^S-\d(-\d+)+$') { return (New-Object Security.Principal.SecurityIdentifier($Account)) }
     return (New-Object Security.Principal.NTAccount($Account)).Translate([Security.Principal.SecurityIdentifier])
 }
-$credentialSid = Resolve-AccountSid $credential.UserName
-if ($credentialSid.Value -cne $identity.User.Value) { throw 'OWNER_CREDENTIAL_MISMATCH' }
+if ($LogonMode -eq 'Password') {
+    $credentialSid = Resolve-AccountSid $credential.UserName
+    if ($credentialSid.Value -cne $identity.User.Value) { throw 'OWNER_CREDENTIAL_MISMATCH' }
+}
 $created = $false
 $registered = $false
 $historyEnabledHere = $false
@@ -85,14 +102,20 @@ try {
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $root
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-    $password = $credential.GetNetworkCredential().Password
-    try {
-        Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $trigger -Settings $settings -User $identity.Name -Password $password -RunLevel Limited -ErrorAction Stop | Out-Null
+    if ($LogonMode -eq 'Password') {
+        $password = $credential.GetNetworkCredential().Password
+        try {
+            Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $trigger -Settings $settings -User $identity.Name -Password $password -RunLevel Limited -ErrorAction Stop | Out-Null
+            $registered = $true
+        } finally { $password = $null; $credential = $null }
+    } else {
+        $taskPrincipal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType S4U -RunLevel Limited
+        Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $trigger -Settings $settings -Principal $taskPrincipal -ErrorAction Stop | Out-Null
         $registered = $true
-    } finally { $password = $null; $credential = $null }
+    }
     $task = Get-ScheduledTask -TaskName $name -TaskPath '\'
     $readbackSid = Resolve-AccountSid $task.Principal.UserId
-    if ($readbackSid.Value -cne $identity.User.Value -or [string]$task.Principal.LogonType -ne 'Password' -or
+    if ($readbackSid.Value -cne $identity.User.Value -or [string]$task.Principal.LogonType -ne $LogonMode -or
         [string]$task.Principal.RunLevel -ne 'Limited' -or @($task.Triggers).Count -ne 1 -or
         $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskBootTrigger' -or -not $task.Triggers[0].Enabled -or
         @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -cne $powershell -or $task.Actions[0].Arguments -cne $arguments -or

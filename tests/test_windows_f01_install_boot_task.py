@@ -28,3 +28,11 @@ class BootTaskInstallerContract(unittest.TestCase):
         self.assertLess(BODY.index("/e:true"),BODY.index("Enable-ScheduledTask"))
         self.assertIn("TASK_HISTORY_READBACK_FAILED",BODY)
         self.assertIn("TASK_HISTORY_ROLLBACK_REVIEW_REQUIRED",BODY)
+
+    def test_s4u_requires_elevated_same_owner_capability_probe(self):
+        self.assertLess(BODY.index("OWNER_ELEVATION_REQUIRED"), BODY.index("S4U_CAPABILITY_NOT_ESTABLISHED"))
+        self.assertLess(BODY.index("S4U_CAPABILITY_NOT_ESTABLISHED"), BODY.index("-LogonType S4U"))
+        self.assertIn("-UserId $identity.User.Value -LogonType S4U -RunLevel Limited",BODY)
+        self.assertIn("S4U_PROBE_CLEANUP=PASS",BODY)
+        self.assertIn("COLD_BOOT=NOT_VERIFIED",BODY)
+        self.assertIn("[string]$task.Principal.LogonType -ne $LogonMode",BODY)
