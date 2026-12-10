@@ -3,7 +3,10 @@ import sys
 from pathlib import Path
 from copy import deepcopy
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-from f01_windows_boot_gate import evaluate, SCHEMA
+from f01_windows_boot_gate import evaluate as raw_evaluate, SCHEMA
+
+def evaluate(*args, **kwargs):
+    return raw_evaluate(*args, unattended_attested=True, **kwargs)
 
 BOOT = "2026-01-02T00:00:00Z"
 OLD = "2026-01-01T00:00:00Z"
@@ -32,6 +35,11 @@ class WindowsBootGateTest(unittest.TestCase):
         for key,value in (("wsl_running",True),("wsl_running",None),("health_ok",True),("development_tools_present",True)):
             a,b,c=fixture();a[key]=value
             self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
+    def test_no_attestation_or_task_self_observation(self):
+        a,b,c=fixture()
+        self.assertNotEqual(raw_evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
+        c["phase"]="after_launch"
+        self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
     def test_stale_boot(self):
         self.assertNotEqual(evaluate(BOOT,*fixture())["windows_native_evidence"],"PASS")
     def test_manual_trigger(self):

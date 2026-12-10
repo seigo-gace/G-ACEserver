@@ -6,31 +6,39 @@ $ErrorActionPreference = 'Stop'
 # The observer never runs a Linux command. Output is private Windows-local evidence.
 function Get-F01Observation {
     $boot = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5).LastBootUpTime.ToUniversalTime()
+    function Read-WslNames([string]$Arguments) {
+        $query = $null
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = Join-Path $env:SystemRoot 'System32\wsl.exe'
+            $psi.Arguments = $Arguments
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = [Text.Encoding]::Unicode
+            $query = [Diagnostics.Process]::Start($psi)
+            $out = $query.StandardOutput.ReadToEndAsync()
+            $err = $query.StandardError.ReadToEndAsync()
+            if ($query.WaitForExit(5000) -and $query.ExitCode -eq 0 -and $out.Wait(1000) -and $err.Wait(1000)) {
+                return @{ok=$true;names=@(($out.Result -replace '\x00','') -split '\r?\n' | ForEach-Object { $_.Trim() })}
+            }
+        } catch {}
+        finally {
+            if ($null -ne $query) {
+                # Cancel only the list-query client if it hangs.
+                if (-not $query.HasExited) { try { $query.Kill() } catch {} }
+                $query.Dispose()
+            }
+        }
+        return @{ok=$false;names=@()}
+    }
     $running = $null
-    $query = $null
-    try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = Join-Path $env:SystemRoot 'System32\wsl.exe'
-        $psi.Arguments = '--list --running --quiet'
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = [Text.Encoding]::Unicode
-        $query = [Diagnostics.Process]::Start($psi)
-        $out = $query.StandardOutput.ReadToEndAsync()
-        $err = $query.StandardError.ReadToEndAsync()
-        if ($query.WaitForExit(5000) -and $query.ExitCode -eq 0 -and $out.Wait(1000) -and $err.Wait(1000)) {
-            $names = @(($out.Result -replace '\x00','') -split '\r?\n' | ForEach-Object { $_.Trim() })
-            $running = $names -ccontains $Distribution
-        }
-    } catch { $running = $null }
-    finally {
-        if ($null -ne $query) {
-            # Only the list-query client, never a distribution or other WSL session.
-            if (-not $query.HasExited) { try { $query.Kill() } catch {} }
-            $query.Dispose()
-        }
+    $all = Read-WslNames '--list --quiet'
+    $active = Read-WslNames '--list --running --quiet'
+    # A blank/broken redirected WSL listing cannot establish a stopped distro.
+    if ($all.ok -and ($all.names -ccontains $Distribution) -and $active.ok) {
+        $running = $active.names -ccontains $Distribution
     }
     $health = $false
     try {
@@ -45,7 +53,7 @@ function Get-F01Observation {
             try {
                 $buffer = New-Object char[] 4097
                 $n = $reader.ReadBlock($buffer,0,4097)
-                if ($n -lt 4097) {
+                if ($n -gt 0 -and $n -lt 4097) {
                     $body = (-join $buffer[0..($n-1)]) | ConvertFrom-Json
                     $health = ([int]$response.StatusCode -eq 200 -and $body.status -ceq 'ok' -and $body.service -ceq 'gserver')
                 }

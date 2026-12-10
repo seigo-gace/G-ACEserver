@@ -14,10 +14,11 @@ def stamp(value):
     return parsed.astimezone(timezone.utc)
 
 
-def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=300):
+def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=300, unattended_attested=False):
     """Validate independent Windows evidence, never infer other layer acceptance.
 
-    The caller must supply actual owner-local evidence, not fixtures. The first
+    The caller must supply actual owner-local evidence and explicit no-intervention
+    attestation, not fixtures. The first
     independent observation must precede any post-boot Linux command. A pass
     here is Windows-only; authenticated Storage/SQLite and inventory are separate.
     """
@@ -26,7 +27,7 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
               "windows_native_evidence": "NOT_VERIFIED"}
     try:
         records = (prelaunch, first_ready, independent)
-        if type(limit_seconds) is not int or limit_seconds <= 0:
+        if unattended_attested is not True or type(limit_seconds) is not int or limit_seconds <= 0:
             return failed
         if not all(isinstance(row, dict) and row.get("schema") == SCHEMA
                    and row.get("probe_mode") == "windows_native_no_distro_launch"
@@ -38,7 +39,8 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
         pre, ready, observed = (stamp(row["observed_at"]) for row in records)
         if not boot <= pre < ready <= observed:
             return failed
-        if prelaunch.get("phase") != "before_launch" or first_ready.get("phase") != "after_launch":
+        if (prelaunch.get("phase") != "before_launch" or first_ready.get("phase") != "after_launch"
+                or independent.get("phase") is not None or independent is first_ready):
             return failed
         if prelaunch.get("wsl_running") is not False or prelaunch.get("health_ok") is not False:
             return failed
