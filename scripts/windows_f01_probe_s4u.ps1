@@ -61,7 +61,7 @@ try {
     $sid=$task.Principal.UserId
     if ($sid -notmatch '^S-\d(-\d+)+$') {$sid=(New-Object Security.Principal.NTAccount($sid)).Translate([Security.Principal.SecurityIdentifier]).Value}
     if ($sid -cne $owner -or [string]$task.Principal.LogonType -ne 'S4U' -or [string]$task.Principal.RunLevel -ne 'Limited' -or
-        @($task.Triggers).Count -ne 0 -or @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -cne $exe -or $task.Actions[0].Arguments -cne $args) {throw 'PROBE_TASK_READBACK_MISMATCH'}
+        @($task.Triggers | Where-Object {$null -ne $_}).Count -ne 0 -or @($task.Actions).Count -ne 1 -or -not [string]::Equals($task.Actions[0].Execute,$exe,[StringComparison]::OrdinalIgnoreCase) -or $task.Actions[0].Arguments -cne $args) {throw 'PROBE_TASK_READBACK_MISMATCH'}
     $verifiedTask=$true
     Start-ScheduledTask -TaskName $name -TaskPath '\'
     $started=$true
