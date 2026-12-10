@@ -52,7 +52,7 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
         events = independent["task_events"]
         if not isinstance(events, list) or any(not isinstance(e, dict) for e in events):
             return failed
-        if any(e.get("id") == 110 for e in events):
+        if any(e.get("id") in (110, 101, 111, 202, 203) for e in events):
             return failed
         launches = [e for e in events if e.get("id") == 118
                     and isinstance(e.get("instance"), str) and e["instance"]
@@ -60,9 +60,16 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
         if len(launches) != 1:
             return failed
         instance = launches[0]["instance"]
-        if not all(any(e.get("id") == code and e.get("instance") == instance
-                       and stamp(launches[0]["at"]) <= stamp(e["at"]) <= pre
-                       for e in events) for code in (100, 200)):
+        starts = []
+        for code in (100, 200):
+            matching = [e for e in events if e.get("id") == code and e.get("instance") == instance]
+            if len(matching) != 1:
+                return failed
+            starts.append(stamp(matching[0]["at"]))
+        if not stamp(launches[0]["at"]) <= starts[0] <= starts[1] <= pre:
+            return failed
+        if any(e.get("id") in (102, 201) and e.get("instance") == instance
+               and stamp(e["at"]) <= ready for e in events):
             return failed
         elapsed = (ready - boot).total_seconds()
         return {"windows_autostart_to_wsl": "PASS",

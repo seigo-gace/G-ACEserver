@@ -34,7 +34,17 @@ BOT_SPOOL_DIR = os.environ.get("GSERVER_BOT_SPOOL_DIR", "")
 BOT_AUTH_FILE = os.environ.get("GSERVER_BOT_AUTH_FILE", "")
 BOT_GATEWAY_URL_FILE = os.environ.get("GSERVER_BOT_GATEWAY_URL_FILE", "/var/lib/gserver/gateway-url")
 BOT_GATEWAY_TOKEN_FILE = os.environ.get("GSERVER_BOT_GATEWAY_TOKEN_FILE", "/var/lib/gserver/gateway-token")
-FILES = Storage(G_MOUNT, FILES_ROOT) if FILES_ROOT else None
+FILES = Storage(G_MOUNT, FILES_ROOT, require_g_drive=os.environ.get('GSERVER_STORAGE_REQUIRE_G_DRIVE') == '1') if FILES_ROOT else None
+
+
+def storage_ready():
+    if FILES is None:
+        return os.path.ismount(G_MOUNT)
+    try:
+        with FILES.directory():
+            return True
+    except (StorageUnavailable, InvalidPath, OSError):
+        return False
 
 logger = logging.getLogger("gserver")
 logger.setLevel(logging.INFO)
@@ -233,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/ready":
-            ready = os.path.ismount(G_MOUNT)
+            ready = storage_ready()
             self._json({"status": "ready" if ready else "storage_unavailable",
                         "storage_ready": ready,
                         "kb": "not_integrated", "tgs": "not_integrated"},
@@ -246,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
                 "service": "gserver",
                 "timestamp": now,
                 "uptime_seconds": round(time.monotonic() - self.server.start_ts, 2),
-                "storage_ready": os.path.ismount(G_MOUNT),
+                "storage_ready": storage_ready(),
                 "kb": "not_integrated", "tgs": "not_integrated",
             }
             self._json(payload)
@@ -254,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/storage" or path == "/mounts":
             try:
+                if not storage_ready():
+                    raise OSError('storage unavailable')
                 summary = disk_summary(G_MOUNT)
             except OSError:
                 self._json({"error": "storage_unavailable"}, status=503)

@@ -50,7 +50,14 @@ function Save-Observation([string]$Phase) {
 }
 $initial = Save-Observation 'before_launch'
 $monitor = $true
-$until = [DateTime]::UtcNow.AddMinutes(5)
+# The deadline is Windows boot, not when this task happens to start.
+# Keep observing beyond the target for diagnosis, never convert late success to PASS.
+$until = [DateTime]::UtcNow.AddMinutes(15)
+if ($null -ne $initial) {
+    $until = [DateTimeOffset]::Parse($initial.boot_id).UtcDateTime.AddMinutes(15)
+}
+$readySamples = 0
+$lastStopped = 0
 $delay = 15
 while ($true) {
     $started = [DateTime]::UtcNow
@@ -64,15 +71,34 @@ while ($true) {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $client = [Diagnostics.Process]::Start($psi)
+        $attemptClock = [Diagnostics.Stopwatch]::StartNew()
+        $lastStopped = 0
         while (-not $client.WaitForExit(5000)) {
             if ($monitor) {
                 $sample = Save-Observation 'after_launch'
-                if (($null -ne $sample -and $sample.wsl_running -eq $true -and $sample.health_ok -eq $true) -or [DateTime]::UtcNow -ge $until) {
-                    $monitor = $false
+                if ($null -ne $sample -and $sample.wsl_running -eq $true -and $sample.health_ok -eq $true) {
+                    $readySamples++
+                } else { $readySamples = 0 }
+                # A stuck launch client may be retried only if the distro is
+                # positively observed stopped twice, never on unknown status.
+                if ($null -ne $sample -and $sample.wsl_running -is [bool] -and -not $sample.wsl_running) {
+                    $lastStopped++
+                } else { $lastStopped = 0 }
+                if ($attemptClock.Elapsed.TotalSeconds -ge 90 -and $lastStopped -ge 2) {
+                    $confirm = Save-Observation 'before_client_retry'
+                    if ($null -ne $confirm -and $confirm.wsl_running -is [bool] -and -not $confirm.wsl_running) {
+                        # Cancel only this task's own Windows client; no WSL
+                        # shutdown, distro termination, or other process kill.
+                        $client.Kill()
+                        $client.WaitForExit(5000) | Out-Null
+                        Write-Warning 'WSL_LAUNCH_CLIENT_RETRY'
+                        break
+                    }
                 }
+                if ($readySamples -ge 2 -or [DateTime]::UtcNow -ge $until) { $monitor = $false }
             }
         }
-        $code = $client.ExitCode
+        $code = if ($client.HasExited) { $client.ExitCode } else { -1 }
     } catch { $code = -1 }
     finally {
         if ($null -ne $client) { $client.Dispose() }
@@ -80,6 +106,8 @@ while ($true) {
     $elapsed = ([DateTime]::UtcNow - $started).TotalSeconds
     Write-Output ('GSERVER_WSL_KEEPALIVE_EXIT=' + $code + ';ELAPSED_SECONDS=' + [int]$elapsed)
     if ($elapsed -ge 120) { $delay = 15 }
+    $readySamples = 0
+    if ([DateTime]::UtcNow -lt $until) { $monitor = $true }
     Start-Sleep -Seconds $delay
     $delay = [Math]::Min(120, $delay * 2)
 }

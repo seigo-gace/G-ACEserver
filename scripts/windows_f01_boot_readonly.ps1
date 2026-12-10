@@ -67,7 +67,7 @@ function Get-F01Observation {
             $channel = 'Microsoft-Windows-TaskScheduler/Operational'
             $log = Get-WinEvent -ListLog $channel -ErrorAction Stop
             if ($log.IsEnabled) {
-                $records = @(Get-WinEvent -FilterHashtable @{LogName=$channel;Id=@(118,110,100,200);StartTime=$boot.ToLocalTime()} -ErrorAction Stop)
+                $records = @(Get-WinEvent -FilterHashtable @{LogName=$channel;Id=@(118,110,100,200,101,102,111,201,202,203);StartTime=$boot.ToLocalTime()} -ErrorAction Stop)
                 foreach ($record in $records) {
                     $xml = [xml]$record.ToXml()
                     $data = @{}
@@ -75,7 +75,7 @@ function Get-F01Observation {
                     if ($data['TaskName'] -ceq '\Gserver-F01-Boot') {
                         $instance = $data['InstanceId']
                         if (-not $instance) { $instance = $data['TaskInstanceId'] }
-                        $events += @{id=[int]$record.Id;at=$record.TimeCreated.ToUniversalTime().ToString('o');instance=$instance}
+                        $events += @{id=[int]$record.Id;at=$record.TimeCreated.ToUniversalTime().ToString('o');instance=$instance;record_id=[long]$record.RecordId}
                     }
                 }
                 $history = $true

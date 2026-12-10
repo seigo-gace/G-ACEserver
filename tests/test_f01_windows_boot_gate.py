@@ -58,6 +58,15 @@ class WindowsBootGateTest(unittest.TestCase):
         self.assertNotEqual(evaluate(OLD,a,b,None)["windows_native_evidence"],"PASS")
         c["health_ok"]=False
         self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
+    def test_task_failure_or_exit_before_ready(self):
+        for code in (101, 102, 111, 201, 202, 203):
+            a,b,c=fixture()
+            c["task_events"].append(dict(id=code,instance="same-instance",at="2026-01-02T00:01:00Z"))
+            self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
+    def test_action_cannot_precede_task_start(self):
+        a,b,c=fixture()
+        c["task_events"][1]["at"]="2026-01-02T00:00:09Z"
+        self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
     def test_malformed_evidence(self):
         a,b,c=fixture();c["task_events"][0]["at"]="invalid"
         self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
