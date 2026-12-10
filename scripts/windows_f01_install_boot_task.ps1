@@ -53,8 +53,11 @@ if ($policy -eq 'Restricted' -or $policy -eq 'Undefined') { throw 'EXISTING_EXEC
 # Windows Task Scheduler stores the credential; it is not logged or written here.
 $credential = Get-Credential -UserName $identity.Name -Message 'Authorize the existing Ubuntu owner for the Gserver startup task.'
 if ($null -eq $credential) { throw 'OWNER_CREDENTIAL_REQUIRED' }
-$credentialAccount = New-Object Security.Principal.NTAccount($credential.UserName)
-$credentialSid = $credentialAccount.Translate([Security.Principal.SecurityIdentifier])
+function Resolve-AccountSid([string]$Account) {
+    if ($Account -match '^S-\d(-\d+)+$') { return (New-Object Security.Principal.SecurityIdentifier($Account)) }
+    return (New-Object Security.Principal.NTAccount($Account)).Translate([Security.Principal.SecurityIdentifier])
+}
+$credentialSid = Resolve-AccountSid $credential.UserName
 if ($credentialSid.Value -cne $identity.User.Value) { throw 'OWNER_CREDENTIAL_MISMATCH' }
 $created = $false
 $registered = $false
@@ -81,28 +84,52 @@ try {
     $arguments = '-NoLogo -NoProfile -NonInteractive -File "'+$actionScript+'" -Distribution "'+$Distribution+'"'
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $arguments -WorkingDirectory $root
     $trigger = New-ScheduledTaskTrigger -AtStartup
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+    $settings = New-ScheduledTaskSettingsSet -Disable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
     $password = $credential.GetNetworkCredential().Password
     try {
         Register-ScheduledTask -TaskPath '\' -TaskName $name -Action $action -Trigger $trigger -Settings $settings -User $identity.Name -Password $password -RunLevel Limited -ErrorAction Stop | Out-Null
         $registered = $true
     } finally { $password = $null; $credential = $null }
     $task = Get-ScheduledTask -TaskName $name -TaskPath '\'
-    $readbackSid = (New-Object Security.Principal.NTAccount($task.Principal.UserId)).Translate([Security.Principal.SecurityIdentifier])
+    $readbackSid = Resolve-AccountSid $task.Principal.UserId
     if ($readbackSid.Value -cne $identity.User.Value -or [string]$task.Principal.LogonType -ne 'Password' -or
         [string]$task.Principal.RunLevel -ne 'Limited' -or @($task.Triggers).Count -ne 1 -or
         $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskBootTrigger' -or -not $task.Triggers[0].Enabled -or
         @($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -cne $powershell -or $task.Actions[0].Arguments -cne $arguments -or
-        -not $task.Settings.Enabled -or [string]$task.Settings.MultipleInstances -ne 'IgnoreNew' -or
+        $task.Settings.Enabled -or [string]$task.Settings.MultipleInstances -ne 'IgnoreNew' -or
         $task.Settings.ExecutionTimeLimit -ne 'PT0S' -or $task.Settings.DisallowStartIfOnBatteries -or
-        $task.Settings.StopIfGoingOnBatteries -or $task.Settings.RunOnlyIfIdle -or -not $task.Settings.StartWhenAvailable) {
+        $task.Settings.StopIfGoingOnBatteries -or $task.Settings.RunOnlyIfIdle -or $task.Settings.RunOnlyIfNetworkAvailable -or -not $task.Settings.StartWhenAvailable -or
+        $task.Settings.RestartCount -ne 999 -or $task.Settings.RestartInterval -ne 'PT1M' -or $task.Actions[0].WorkingDirectory -cne $root) {
         throw 'TASK_READBACK_MISMATCH'
     }
+    # Enable only after reading back the disabled task's full contract.
+    Enable-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop | Out-Null
+    $enabled = Get-ScheduledTask -TaskName $name -TaskPath '\'
+    if (-not $enabled.Settings.Enabled) { throw 'TASK_ENABLE_READBACK_MISMATCH' }
     Write-Output 'TASK_REGISTRATION_READBACK=PASS;WINDOWS_REBOOT_RECOVERY=NOT_VERIFIED'
 } catch {
     # Preserve a running task and every pre-existing file; never stop WSL.
     # If registration might have succeeded, retain the directory and report
     # incomplete installation rather than deleting its action files.
+    if ($registered) {
+        # The task name did not exist at preflight. Still verify the exact
+        # owner/action before touching the candidate, and never stop a running task.
+        try {
+            $candidate = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+            $candidateSid = Resolve-AccountSid $candidate.Principal.UserId
+            if ($candidateSid.Value -ceq $identity.User.Value -and @($candidate.Actions).Count -eq 1 -and
+                $candidate.Actions[0].Execute -ceq $powershell -and $candidate.Actions[0].Arguments -ceq $arguments) {
+                if ($candidate.Settings.Enabled) {
+                    Disable-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop | Out-Null
+                }
+                $candidate = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop
+                if (-not $candidate.Settings.Enabled -and [string]$candidate.State -ne 'Running') {
+                    Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false -ErrorAction Stop
+                    $registered = $false
+                }
+            }
+        } catch { Write-Warning 'OWNER_REVIEW_REQUIRED_FOR_PARTIAL_TASK' }
+    }
     if ($created -and -not $registered) {
         $unexpected = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -ceq $name })
         if ($unexpected.Count -eq 0) {

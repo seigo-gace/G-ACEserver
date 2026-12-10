@@ -14,3 +14,11 @@ class BootTaskInstallerContract(unittest.TestCase):
         self.assertIn("EXISTING_STARTUP_TASK_REVIEW_REQUIRED",BODY)
         self.assertIn("EXISTING_INSTALL_DIRECTORY_REVIEW_REQUIRED",BODY)
         self.assertIn("WINDOWS_REBOOT_RECOVERY=NOT_VERIFIED",BODY)
+
+    def test_register_disabled_verify_then_enable(self):
+        self.assertIn("New-ScheduledTaskSettingsSet -Disable",BODY)
+        self.assertLess(BODY.index("TASK_READBACK_MISMATCH"),BODY.index("Enable-ScheduledTask"))
+        self.assertIn("Resolve-AccountSid",BODY)
+        self.assertIn("OWNER_REVIEW_REQUIRED_FOR_PARTIAL_TASK",BODY)
+        self.assertIn("Unregister-ScheduledTask -TaskName $name",BODY)
+        self.assertIn("[string]$candidate.State -ne 'Running'",BODY)
