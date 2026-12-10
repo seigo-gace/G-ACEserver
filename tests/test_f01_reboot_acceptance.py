@@ -170,6 +170,8 @@ class F01RebootAcceptanceTests(unittest.TestCase):
         confirmed=dict(b,observed_at="2026-01-02T00:02:05Z")
         native={"before_launch":a,"first_ready":b,"confirmed_ready":confirmed,"independent":c}
         with patch.object(reboot,"_run",side_effect=AssertionError("offline must not execute")):
+            self.assertTrue(reboot.full_baseline_ready(before))
+            self.assertFalse(reboot.full_baseline_ready(snapshot()))
             verdict=reboot.evaluate_full(before,after,native,unattended_attested=True)
             self.assertEqual(verdict["unattended_local_f01"],"PASS")
             self.assertEqual(verdict["windows_reboot_recovery"],"NOT_VERIFIED")

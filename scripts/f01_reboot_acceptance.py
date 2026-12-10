@@ -380,6 +380,21 @@ def compare(before: dict, after: dict) -> dict:
     }
 
 
+def full_baseline_ready(snapshot):
+    if not baseline_ready(snapshot) or snapshot.get("schema") != SCHEMA:
+        return False
+    drive = snapshot.get("g_drive",{})
+    storage = snapshot.get("core_storage_recovery",{})
+    terminal = snapshot.get("terminal",{})
+    fingerprint=drive.get("volume_fingerprint")
+    return (isinstance(fingerprint,str) and len(fingerprint)==64
+            and all(c in "0123456789abcdef" for c in fingerprint)
+            and drive.get("host_mount") is True and drive.get("container_bind") is True
+            and storage.get("owner_storage") is True and storage.get("sqlite_quick_check") is True
+            and all(terminal.get(k) is True for k in ("gserver-terminal-host.service",
+                    "gserver-terminal-cloudflared.service","terminal_health")))
+
+
 def evaluate_full(before, after, native, *, unattended_attested=False, limit_seconds=300):
     """Offline decision: all evidence must refer to a single actual Windows boot.
     No subprocess is run by this function. Never use a caller-chosen later limit
@@ -415,7 +430,8 @@ def evaluate_full(before, after, native, *, unattended_attested=False, limit_sec
         # Tunnel process and local Terminal health do NOT prove external reachability.
         # The complete verdict remains fail-closed until external evidence is
         # correlated and all app-specific required probes are implemented.
-        local_full = (local.get("local_reboot_recovery") == "PASS"
+        local_full = (full_baseline_ready(before) and after.get('schema') == SCHEMA
+                      and local.get("local_reboot_recovery") == "PASS"
                       and windows.get("windows_native_evidence") == "PASS"
                       and order_ok and deadline_ok and g_ok and storage_ok and sqlite_ok and terminal_ok)
         return {**local, **windows, "windows_observation_precedes_local": order_ok,
@@ -459,7 +475,7 @@ def emit(payload: dict, action: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("capture", "compare", "capture-after", "evaluate-offline"))
+    parser.add_argument("action", choices=("capture", "capture-full", "compare", "capture-after", "evaluate-offline"))
     parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE)
     parser.add_argument("--after", type=Path)
     parser.add_argument("--native", type=Path)
@@ -481,8 +497,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise EvidenceError("AFTER_NOT_NEW_WINDOWS_BOOT")
             write_private_json(args.after, after)
             return emit({"after_captured": True, "windows_reboot_recovery": "NOT_VERIFIED", "verify": "PASS"}, "F01_REBOOT_AFTER_CAPTURE")
-        if args.action == "capture":
+        if args.action in ("capture", "capture-full"):
             snapshot = capture_snapshot()
+            if args.action == "capture-full" and not full_baseline_ready(snapshot):
+                raise EvidenceError("FULL_BEFORE_BASELINE_NOT_READY")
             if not baseline_ready(snapshot):
                 raise EvidenceError("BEFORE_BASELINE_NOT_READY")
             if evidence_time(snapshot["windows_boot_id"]) > evidence_time(snapshot["captured_at_utc"]):
