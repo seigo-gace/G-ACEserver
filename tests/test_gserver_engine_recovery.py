@@ -93,6 +93,57 @@ class EngineRecoveryPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(boot.PolicyError,"EFFECTIVE_CONFIG_CHANGED_BEYOND_TWO_KEYS"):
             boot.validate_effective_bolt_diff(before,after)
 
+    def test_bolt_next_boot_private_backup_and_exact_rollback(self):
+        import hashlib, stat
+        path=self.root/"config.toml"
+        original=b'version = 4\n[timeouts]\n"io.containerd.timeout.bolt.open" = "0s"\n'
+        path.write_bytes(original)
+        path.chmod(0o640)
+        calls=[]
+        def runner(*args):
+            calls.append(args)
+            if args[0]=="systemctl":
+                return "argv[]=/usr/bin/containerd ;"
+            return pathlib.Path(args[2]).read_text()
+        outcome=boot.apply_bolt_next_boot(path,runner=runner)
+        self.assertTrue(outcome["changed"])
+        self.assertTrue(outcome["next_boot_config_verified"])
+        self.assertFalse(outcome["services_restarted"])
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o640)
+        backup=self.root/".gserver-f01-recovery"/(outcome["backup_sha256"]+".toml")
+        self.assertEqual(backup.read_bytes(),original)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode),0o600)
+        self.assertFalse(boot.apply_bolt_next_boot(path,runner=runner)["changed"])
+        with self.assertRaisesRegex(boot.PolicyError,"ROLLBACK_CURRENT_CONFIG_MISMATCH"):
+            boot.rollback_bolt_next_boot(outcome["backup_sha256"],"0"*64,path,runner)
+        self.assertTrue(boot.rollback_bolt_next_boot(outcome["backup_sha256"],outcome["candidate_sha256"],path,runner)["restored"])
+        self.assertEqual(path.read_bytes(),original)
+        self.assertTrue(all("restart" not in c and "stop" not in c for c in calls))
+
+    def test_bolt_next_boot_failed_effective_readback_rolls_back(self):
+        path=self.root/"config.toml"
+        original=b'version = 4\n'
+        path.write_bytes(original)
+        def runner(*args):
+            if args[0]=="systemctl":
+                return "argv[]=/usr/bin/containerd ;"
+            p=pathlib.Path(args[2])
+            if p==path and p.read_bytes()!=original:
+                return 'version = 3\n'
+            return p.read_text()
+        with self.assertRaisesRegex(boot.PolicyError,"EFFECTIVE_CONFIG_CHANGED_BEYOND_TWO_KEYS"):
+            boot.apply_bolt_next_boot(path,runner=runner)
+        self.assertEqual(path.read_bytes(),original)
+
+    def test_bolt_next_boot_rejects_symlink(self):
+        path=self.root/"config.toml"
+        target=self.root/"other.toml"
+        target.write_text("version = 4\n")
+        path.symlink_to(target)
+        with self.assertRaises(boot.PolicyError):
+            boot.apply_bolt_next_boot(path,runner=lambda *args:"")
+        self.assertEqual(target.read_text(),"version = 4\n")
+
     def test_docker_has_actual_containerd_rpc_probe_no_db_operations(self):
         policy = boot.POLICIES["docker.service"].decode()
         self.assertIn("ctr --address /run/containerd/containerd.sock version", policy)
