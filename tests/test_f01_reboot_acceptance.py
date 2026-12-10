@@ -155,6 +155,35 @@ class F01RebootAcceptanceTests(unittest.TestCase):
         result = reboot.compare(before, after)
         self.assertEqual(result["local_reboot_recovery"], "NOT_VERIFIED")
 
+    def test_offline_full_gate_never_confuses_late_capture_with_deadline(self):
+        from test_f01_windows_boot_gate import fixture
+        a,b,c=fixture()
+        before,after=snapshot(),snapshot("win-b","wsl-b")
+        before["windows_boot_id"]="2026-01-01T00:00:00Z"
+        before["captured_at_utc"]="2026-01-01T00:01:00Z"
+        after["windows_boot_id"]="2026-01-02T00:00:00Z"
+        after["captured_at_utc"]="2026-01-02T00:04:00Z"
+        for snap in (before,after):
+            snap["g_drive"]={"host_mount":True,"container_bind":True,"volume_fingerprint":"a"*64}
+            snap["core_storage_recovery"].update(owner_storage=True,sqlite_quick_check=True)
+            snap["terminal"]={"gserver-terminal-host.service":True,"gserver-terminal-cloudflared.service":True,"terminal_health":True}
+        native={"before_launch":a,"first_ready":b,"independent":c}
+        with patch.object(reboot,"_run",side_effect=AssertionError("offline must not execute")):
+            verdict=reboot.evaluate_full(before,after,native,unattended_attested=True)
+            self.assertEqual(verdict["unattended_local_f01"],"PASS")
+            self.assertEqual(verdict["windows_reboot_recovery"],"NOT_VERIFIED")
+            for field in ("owner_storage","sqlite_quick_check"):
+                after["core_storage_recovery"][field]=False
+                self.assertNotEqual(reboot.evaluate_full(before,after,native,unattended_attested=True)["unattended_local_f01"],"PASS")
+                after["core_storage_recovery"][field]=True
+            after["g_drive"]["volume_fingerprint"]="b"*64
+            self.assertFalse(reboot.evaluate_full(before,after,native,unattended_attested=True)["g_drive_identity_and_bind"])
+            after["g_drive"]["volume_fingerprint"]="a"*64
+            after["captured_at_utc"]="2026-01-02T00:05:01Z"
+            self.assertFalse(reboot.evaluate_full(before,after,native,unattended_attested=True)["all_local_checks_within_deadline"])
+            after["captured_at_utc"]="2026-01-02T00:02:59Z"
+            self.assertFalse(reboot.evaluate_full(before,after,native,unattended_attested=True)["windows_observation_precedes_local"])
+
     def test_starting_health_not_a_healthy_baseline(self):
         before = snapshot()
         before["containers"]["app"] = {"state": "running", "image": "app-image", "health": "starting"}

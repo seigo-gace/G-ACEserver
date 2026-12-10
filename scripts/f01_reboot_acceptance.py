@@ -17,9 +17,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import audit_f01_wsl_boot
+from gserverctl import prepare_storage
+from f01_windows_boot_gate import evaluate as evaluate_windows
+import hashlib
 
 
-SCHEMA = "gserver.f01-reboot-evidence.v2"
+SCHEMA = "gserver.f01-reboot-evidence.v3"
 DEFAULT_EVIDENCE = (
     Path.home() / ".local" / "state" / "gserver" / "verification" / "f01-reboot-before.json"
 )
@@ -109,12 +112,73 @@ def core_storage_recovery() -> dict:
         return {"verified": False}
     if not isinstance(result, dict):
         return {"verified": False}
-    return {"verified": (
-        proc.returncode == 0
-        and result.get("current_recovery_checks") == "PASS"
-        and result.get("owner_storage") == "PASS"
-        and result.get("sqlite_quick_check") == "PASS"
-    )}
+    storage_ok = result.get("owner_storage") == "PASS"
+    sqlite_ok = result.get("sqlite_quick_check") == "PASS"
+    return {"verified": (proc.returncode == 0
+                         and result.get("current_recovery_checks") == "PASS"
+                         and storage_ok and sqlite_ok),
+            "owner_storage": storage_ok, "sqlite_quick_check": sqlite_ok}
+
+
+def g_drive_evidence() -> dict:
+    """Read-only source, physical-volume fingerprint and actual Core bind check.
+    Fingerprint remains owner-local and is never emitted in the public verdict.
+    The drive letter alone is not physical-volume identity.
+    """
+    result = {"host_mount": False, "container_bind": False, "volume_fingerprint": None}
+    try:
+        prepare_storage(create=False)
+        result["host_mount"] = True
+        native = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = ("$v=@(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='G:'\"); "
+                   "if($v.Count -ne 1 -or -not $v[0].VolumeSerialNumber){exit 1}; "
+                   "$v[0].VolumeSerialNumber")
+        proc = _run([native, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], timeout=12)
+        serial = proc.stdout.strip()
+        if proc.returncode == 0 and serial and len(serial) <= 64 and serial.isalnum():
+            result["volume_fingerprint"] = hashlib.sha256(("gserver-g-volume:" + serial.upper()).encode()).hexdigest()
+        docker = audit_f01_wsl_boot.docker_cmd()
+        proc = _run(docker + ["inspect", "--format", "{{json .Mounts}}", CORE_CONTAINER], timeout=10)
+        mounts = json.loads(proc.stdout)
+        if proc.returncode or not isinstance(mounts, list):
+            return result
+        target = [m for m in mounts if isinstance(m, dict) and m.get("Destination") == "/mnt/g"]
+        if len(target) != 1 or not all(target[0].get(key) == value for key,value in
+             (("Type","bind"),("Source","/mnt/g/GserverStorage"),("RW",False))):
+            return result
+        # Independently validate the actual container's mount, not only its config.
+        command = ("from pathlib import Path; "
+                   "print('\\n'.join(l for l in Path('/proc/self/mountinfo').read_text().splitlines() "
+                   "if len(l.split())>5 and l.split()[4]=='/mnt/g'))")
+        proc = _run(docker + ["exec", CORE_CONTAINER, "python3", "-c", command], timeout=10)
+        lines = proc.stdout.splitlines()
+        if proc.returncode or len(lines) != 1:
+            return result
+        row = lines[0].split()
+        sep = row.index("-")
+        source = row[sep+2].replace(r"\134","\\").replace("\\","/").rstrip("/").casefold()
+        result["container_bind"] = (row[3] == "/GserverStorage" and row[4] == "/mnt/g"
+             and "ro" in row[5].split(",") and row[sep+1] in ("9p","drvfs") and source == "g:")
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+def terminal_evidence() -> dict:
+    result = {}
+    for unit in ("gserver-terminal-host.service", "gserver-terminal-cloudflared.service"):
+        try:
+            proc = _run(["systemctl", "--user", "is-active", unit], timeout=5)
+            result[unit] = proc.returncode == 0 and proc.stdout.strip() == "active"
+        except (OSError, subprocess.SubprocessError):
+            result[unit] = False
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:8790/healthz", timeout=4) as response:
+            result["terminal_health"] = response.status == 200
+    except (OSError, ValueError):
+        result["terminal_health"] = False
+    return result
 
 
 def container_inventory() -> dict:
@@ -213,6 +277,8 @@ def capture_snapshot() -> dict:
             and health.get("reachable") is True):
         storage = core_storage_recovery()
     inventory = container_inventory()
+    drive = g_drive_evidence()
+    terminal = terminal_evidence()
     if win_before != windows_boot_id() or wsl_before != wsl_boot_id():
         raise EvidenceError("BOOT_CHANGED_DURING_OBSERVATION")
     return {
@@ -229,6 +295,8 @@ def capture_snapshot() -> dict:
         "core_health": health,
         "core_storage_recovery": storage,
         "containers": inventory,
+        "g_drive": drive,
+        "terminal": terminal,
     }
 
 
@@ -312,6 +380,67 @@ def compare(before: dict, after: dict) -> dict:
     }
 
 
+def evaluate_full(before, after, native, *, unattended_attested=False, limit_seconds=300):
+    """Offline decision: all evidence must refer to a single actual Windows boot.
+    No subprocess is run by this function. Never use a caller-chosen later limit
+    to disguise a missed approved target; CLI fixes it at 300 seconds.
+    """
+    try:
+        local = compare(before, after)
+        windows = evaluate_windows(before["windows_boot_id"], native["before_launch"],
+                                   native["first_ready"], native["independent"],
+                                   unattended_attested=unattended_attested, limit_seconds=limit_seconds)
+        after_time = evidence_time(after["captured_at_utc"])
+        boot = evidence_time(after["windows_boot_id"])
+        independent = evidence_time(native["independent"]["observed_at"])
+        native_same_boot = evidence_time(native["independent"]["boot_id"]) == boot
+        # Independent Windows observation must precede any WSL-side capture.
+        order_ok = native_same_boot and independent <= after_time
+        # Conservatively prove all local functional checks within the deadline;
+        # a late manual capture is NOT evidence of timely full readiness.
+        deadline_ok = order_ok and 0 <= (after_time - boot).total_seconds() <= limit_seconds
+        old_drive, new_drive = before.get("g_drive",{}), after.get("g_drive",{})
+        fingerprint = old_drive.get("volume_fingerprint")
+        g_ok = (isinstance(fingerprint,str) and len(fingerprint)==64
+                and all(c in "0123456789abcdef" for c in fingerprint)
+                and fingerprint == new_drive.get("volume_fingerprint")
+                and all(d.get("host_mount") is True and d.get("container_bind") is True
+                        for d in (old_drive,new_drive)))
+        storage = after.get("core_storage_recovery",{})
+        storage_ok = storage.get("owner_storage") is True
+        sqlite_ok = storage.get("sqlite_quick_check") is True
+        terminal_keys = ("gserver-terminal-host.service","gserver-terminal-cloudflared.service","terminal_health")
+        terminal_ok = all(after.get("terminal",{}).get(k) is True for k in terminal_keys)
+        # Tunnel process and local Terminal health do NOT prove external reachability.
+        # The complete verdict remains fail-closed until external evidence is
+        # correlated and all app-specific required probes are implemented.
+        local_full = (local.get("local_reboot_recovery") == "PASS"
+                      and windows.get("windows_native_evidence") == "PASS"
+                      and order_ok and deadline_ok and g_ok and storage_ok and sqlite_ok and terminal_ok)
+        return {**local, **windows, "windows_observation_precedes_local": order_ok,
+                "all_local_checks_within_deadline": deadline_ok, "g_drive_identity_and_bind": g_ok,
+                "authenticated_storage_recovered": storage_ok, "sqlite_integrity_recovered": sqlite_ok,
+                "terminal_local_recovered": terminal_ok,
+                "unattended_local_f01": "PASS" if local_full else "NOT_VERIFIED",
+                "external_service_recovery": "NOT_VERIFIED",
+                "windows_reboot_recovery": "NOT_VERIFIED", "verify": "FAIL"}
+    except (EvidenceError, KeyError, TypeError, AttributeError, ValueError):
+        return {"unattended_local_f01":"NOT_VERIFIED","windows_reboot_recovery":"NOT_VERIFIED","verify":"FAIL"}
+
+
+def load_private_json(path):
+    # Refuse non-regular and symbolic-link evidence; no uncontrolled huge input.
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2*1024*1024:
+        raise EvidenceError("PRIVATE_EVIDENCE_INVALID")
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise EvidenceError("PRIVATE_EVIDENCE_INVALID") from exc
+    if not isinstance(value, dict):
+        raise EvidenceError("PRIVATE_EVIDENCE_INVALID")
+    return value
+
+
 def emit(payload: dict, action: str) -> int:
     print("========== GACE_RESULT_BEGIN ==========")
     print("PROJECT=Gserver")
@@ -329,10 +458,28 @@ def emit(payload: dict, action: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("capture", "compare"))
+    parser.add_argument("action", choices=("capture", "compare", "capture-after", "evaluate-offline"))
     parser.add_argument("--evidence", type=Path, default=DEFAULT_EVIDENCE)
+    parser.add_argument("--after", type=Path)
+    parser.add_argument("--native", type=Path)
+    parser.add_argument("--attest-unattended", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.action == "evaluate-offline":
+            if not args.after or not args.native:
+                raise EvidenceError("AFTER_AND_NATIVE_REQUIRED")
+            return emit(evaluate_full(load_evidence(args.evidence), load_private_json(args.after),
+                       load_private_json(args.native), unattended_attested=args.attest_unattended),
+                       "F01_REBOOT_EVALUATE_OFFLINE")
+        if args.action == "capture-after":
+            if not args.after or args.after.resolve() == args.evidence.resolve() or args.after.exists():
+                raise EvidenceError("NEW_AFTER_EVIDENCE_PATH_REQUIRED")
+            before = load_evidence(args.evidence)
+            after = capture_snapshot()
+            if evidence_time(after["windows_boot_id"]) <= evidence_time(before["captured_at_utc"]):
+                raise EvidenceError("AFTER_NOT_NEW_WINDOWS_BOOT")
+            write_private_json(args.after, after)
+            return emit({"after_captured": True, "windows_reboot_recovery": "NOT_VERIFIED", "verify": "PASS"}, "F01_REBOOT_AFTER_CAPTURE")
         if args.action == "capture":
             snapshot = capture_snapshot()
             if not baseline_ready(snapshot):

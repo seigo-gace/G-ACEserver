@@ -43,3 +43,24 @@ compare same boot and deadline, then validate Docker, inventory,
 authenticated Storage, SQLite, G: and relevant existing terminal
 services separately. No source or fixture result may claim complete
 Windows reboot recovery. 
+
+## Second audit corrections
+Production storage bundle opts into actual opened-directory mount-ID checking
+against container mountinfo: exact read-only G: DrvFs bind and dedicated
+subtree. Wrong ext4/drive/root/read-write binds fail closed for /files and
+readiness. This requires a new reviewed local image/bundle; old immutable
+bundles are not silently replaced. Volume-serial fingerprint in the private
+reboot snapshot is a comparison signal, not a hardware-identity guarantee.
+No disk, data or service changes during tests.
+
+The keepalive records consecutive health samples and retries only its own
+stalled Windows launch client if stopped status is positively confirmed;
+unknown/running state must never be killed. Native evidence rejects startup
+action failure or premature exit. Existing local compare remains partial.
+The new offline evaluation correlates the independent native observation
+with local snapshot chronology, distinct authenticated Storage and SQLite
+checks, expected G: bind and volume serial fingerprint, inventory and
+terminal service state. Capture-after requires a new file; offline verdict
+does not launch WSL. Full local snapshot must be measured by the approved
+deadline (not inferred from HTTP). External ingress remains an open gate.
+No current reboot or service restart is approved.
