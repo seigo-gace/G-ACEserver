@@ -64,3 +64,18 @@ terminal service state. Capture-after requires a new file; offline verdict
 does not launch WSL. Full local snapshot must be measured by the approved
 deadline (not inferred from HTTP). External ingress remains an open gate.
 No current reboot or service restart is approved.
+
+## Engine candidate correction
+The observed containerd cold-start drop-in already provides 300s; do not
+stack a second containerd drop-in or change its current retry delay. The
+revised owner-approved engine candidate adds only Docker's bounded actual
+RPC and metadata-plugin readiness checks, plus a finite start timeout
+and no premature rate cutoff. Existing retry delays and containerd
+settings are verified unchanged. This affects the PC's shared local
+engine, so application requires explicit owner approval and validation
+against the existing workloads. The upstream v2.4.2 metadata plugin
+supports io.containerd.timeout.bolt.open, default 0 (unbounded lock
+wait). That does not prove lock contention caused the observed stall.
+No lock-timeout, config schema, no_sync, database, or disk change is
+applied on speculation. Capture a cold-start lock/I/O trace with owner
+authorization before choosing that separate change.

@@ -50,6 +50,7 @@ function Save-Observation([string]$Phase) {
 }
 $initial = Save-Observation 'before_launch'
 $monitor = $true
+$nextProbe = [DateTime]::UtcNow
 # The deadline is Windows boot, not when this task happens to start.
 # Keep observing beyond the target for diagnosis, never convert late success to PASS.
 $until = [DateTime]::UtcNow.AddMinutes(15)
@@ -74,8 +75,14 @@ while ($true) {
         $attemptClock = [Diagnostics.Stopwatch]::StartNew()
         $lastStopped = 0
         while (-not $client.WaitForExit(5000)) {
-            if ($monitor) {
-                $sample = Save-Observation 'after_launch'
+            if ($monitor -or [DateTime]::UtcNow -ge $nextProbe) {
+                if ($monitor) { $sample = Save-Observation 'after_launch' }
+                else {
+                    # Low-frequency observation after the evidence window; no
+                    # unbounded log growth and no Linux command.
+                    try { $sample = & $observer -ObserveOnly -Distribution $Distribution | ConvertFrom-Json } catch { $sample = $null }
+                }
+                $nextProbe = [DateTime]::UtcNow.AddSeconds(30)
                 if ($null -ne $sample -and $sample.wsl_running -eq $true -and $sample.health_ok -eq $true) {
                     $readySamples++
                 } else { $readySamples = 0 }
@@ -85,14 +92,16 @@ while ($true) {
                     $lastStopped++
                 } else { $lastStopped = 0 }
                 if ($attemptClock.Elapsed.TotalSeconds -ge 90 -and $lastStopped -ge 2) {
-                    $confirm = Save-Observation 'before_client_retry'
+                    $confirm = if ($monitor) { Save-Observation 'before_client_retry' } else { try { & $observer -ObserveOnly -Distribution $Distribution | ConvertFrom-Json } catch { $null } }
                     if ($null -ne $confirm -and $confirm.wsl_running -is [bool] -and -not $confirm.wsl_running) {
                         # Cancel only this task's own Windows client; no WSL
                         # shutdown, distro termination, or other process kill.
                         $client.Kill()
-                        $client.WaitForExit(5000) | Out-Null
-                        Write-Warning 'WSL_LAUNCH_CLIENT_RETRY'
-                        break
+                        if ($client.WaitForExit(5000)) {
+                            Write-Warning 'WSL_LAUNCH_CLIENT_RETRY'
+                            break
+                        }
+                        # Never launch a second client until this one has exited.
                     }
                 }
                 if ($readySamples -ge 2 -or [DateTime]::UtcNow -ge $until) { $monitor = $false }

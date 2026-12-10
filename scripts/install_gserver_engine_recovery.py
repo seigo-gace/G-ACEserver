@@ -11,9 +11,17 @@ import tempfile
 
 ROOT = Path("/etc/systemd/system")
 NAME = "zz-gserver-boot-recovery.conf"
+# Preserve the existing containerd policy (including the measured 5s retry
+# and 300s timeout). Do not stack another containerd drop-in on top of it.
+UNITS = ("containerd.service", "docker.service")
+RPC = "/usr/bin/timeout 15s /usr/bin/ctr --address /run/containerd/containerd.sock version"
+PLUGIN = ("/usr/bin/timeout 15s /bin/bash -o pipefail -ec "
+          "\"/usr/bin/ctr --address /run/containerd/containerd.sock plugins ls | "
+          "/usr/bin/grep -Ex 'io[.]containerd[.]metadata[.]v1[[:space:]]+bolt[[:space:]]+.*[[:space:]]+ok[[:space:]]*'\"")
 POLICIES = {
-    "containerd.service": b"[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nRestart=always\nRestartSec=15s\n",
-    "docker.service": b"[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nExecStartPre=/usr/bin/timeout 15s /usr/bin/ctr --address /run/containerd/containerd.sock version\nRestart=always\nRestartSec=15s\nTimeoutStartSec=600s\n",
+    "docker.service": ("[Unit]\nStartLimitIntervalSec=0\n\n[Service]\n"
+                       "ExecStartPre=" + RPC + "\nExecStartPre=" + PLUGIN + "\n"
+                       "TimeoutStartSec=600s\n").encode(),
 }
 PROPERTIES = ("LoadState", "UnitFileState", "ActiveState", "User", "Restart",
               "RestartUSec", "StartLimitIntervalUSec", "TimeoutStartUSec", "ExecStartPre")
@@ -83,22 +91,25 @@ def eligible(state):
 
 
 def effective(unit, state):
-    common = (eligible(state) and state.get("Restart") == "always"
-              and state.get("RestartUSec") == "15s"
-              and state.get("StartLimitIntervalUSec") in ("0", "0us", "0s"))
-    if unit == "docker.service":
-        return (common and state.get("TimeoutStartUSec") in ("10min", "600s")
-                and "/usr/bin/timeout 15s /usr/bin/ctr --address /run/containerd/containerd.sock version"
-                in state.get("ExecStartPre", ""))
-    return common
+    if not eligible(state) or state.get("Restart") != "always":
+        return False
+    if unit == "containerd.service":
+        return True  # Existing policy is preserved, not certified as cold-boot ready.
+    pre = state.get("ExecStartPre", "")
+    return (state.get("StartLimitIntervalUSec") in ("0", "0us", "0s")
+            and state.get("TimeoutStartUSec") in ("10min", "600s")
+            and RPC in pre and "plugins ls" in pre
+            and "io[.]containerd[.]metadata[.]v1" in pre
+            and "pipefail" in pre)
 
 
 def inspect(runner=run):
     result = {}
-    for unit in POLICIES:
+    for unit in UNITS:
         state = show(unit, runner)
         result[unit] = {
-            "eligible": eligible(state), "effective": effective(unit, state),
+            "eligible": eligible(state), "effective": effective(unit, state) if unit == "docker.service" else None,
+            "policy_preserved": unit == "containerd.service",
             "restart": state.get("Restart"), "restart_delay": state.get("RestartUSec"),
             "start_limit": state.get("StartLimitIntervalUSec"),
             "startup_timeout": state.get("TimeoutStartUSec"),
@@ -111,8 +122,8 @@ def apply(root=ROOT, runner=run):
     safe_dir(root)
     created = []
     directories = []
-    before = {unit: show(unit, runner) for unit in POLICIES}
-    if not all(eligible(state) for state in before.values()):
+    before = {unit: show(unit, runner) for unit in UNITS}
+    if not all(eligible(state) and state.get('Restart') == 'always' for state in before.values()):
         raise PolicyError("EXISTING_ACTIVE_ENABLED_ENGINE_REQUIRED")
     try:
         # Preflight all conflicts before writing any file.
@@ -139,12 +150,17 @@ def apply(root=ROOT, runner=run):
         if created:
             runner("systemd-analyze", "verify", *POLICIES)
             runner("systemctl", "daemon-reload")
-        after = {unit: show(unit, runner) for unit in POLICIES}
+        after = {unit: show(unit, runner) for unit in UNITS}
         if not all(effective(unit, after[unit]) for unit in POLICIES):
             raise PolicyError("EFFECTIVE_POLICY_MISMATCH")
-        # Existing measured containerd timeout is deliberately not changed.
-        if after["containerd.service"].get("TimeoutStartUSec") != before["containerd.service"].get("TimeoutStartUSec"):
-            raise PolicyError("CONTAINERD_TIMEOUT_CHANGED")
+        # Neither engine's existing retry interval may be made slower.
+        for unit in UNITS:
+            for key in ("Restart", "RestartUSec"):
+                if after[unit].get(key) != before[unit].get(key):
+                    raise PolicyError("EXISTING_RETRY_POLICY_CHANGED")
+        for key in ("TimeoutStartUSec", "StartLimitIntervalUSec", "ExecStartPre"):
+            if after["containerd.service"].get(key) != before["containerd.service"].get(key):
+                raise PolicyError("CONTAINERD_POLICY_CHANGED")
         return {"changed": len(created), "effective": True, "services_restarted": False}
     except (OSError, PolicyError, subprocess.SubprocessError):
         for target in reversed(created):
@@ -172,7 +188,7 @@ def main(argv=None):
         if args.apply:
             if os.geteuid() != 0:
                 raise PolicyError("OWNER_ROOT_AUTH_REQUIRED")
-            for path in ("/usr/bin/ctr", "/usr/bin/timeout"):
+            for path in ("/usr/bin/ctr", "/usr/bin/timeout", "/bin/bash", "/usr/bin/grep"):
                 if not os.access(path, os.X_OK):
                     raise PolicyError("ENGINE_PREREQUISITE_MISSING")
             result = apply()
