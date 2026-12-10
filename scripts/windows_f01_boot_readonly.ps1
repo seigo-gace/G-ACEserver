@@ -1,5 +1,97 @@
 # Read-only Windows-side F01 boot path audit. No task creation, WSL config, or service changes.
+[CmdletBinding()]
+param([switch]$ObserveOnly,[string]$Distribution,[switch]$IncludeTaskHistory)
 $ErrorActionPreference = 'Stop'
+
+# The observer never runs a Linux command. Output is private Windows-local evidence.
+function Get-F01Observation {
+    $boot = (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 5).LastBootUpTime.ToUniversalTime()
+    $running = $null
+    $query = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\wsl.exe'
+        $psi.Arguments = '--list --running --quiet'
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::Unicode
+        $query = [Diagnostics.Process]::Start($psi)
+        $out = $query.StandardOutput.ReadToEndAsync()
+        $err = $query.StandardError.ReadToEndAsync()
+        if ($query.WaitForExit(5000) -and $query.ExitCode -eq 0 -and $out.Wait(1000) -and $err.Wait(1000)) {
+            $names = @(($out.Result -replace '\x00','') -split '\r?\n' | ForEach-Object { $_.Trim() })
+            $running = $names -ccontains $Distribution
+        }
+    } catch { $running = $null }
+    finally {
+        if ($null -ne $query) {
+            # Only the list-query client, never a distribution or other WSL session.
+            if (-not $query.HasExited) { try { $query.Kill() } catch {} }
+            $query.Dispose()
+        }
+    }
+    $health = $false
+    try {
+        $request = [Net.HttpWebRequest]::Create('http://127.0.0.1:18765/health')
+        $request.Proxy = $null
+        $request.Timeout = 2000
+        $request.ReadWriteTimeout = 2000
+        $request.AllowAutoRedirect = $false
+        $response = $request.GetResponse()
+        try {
+            $reader = New-Object IO.StreamReader($response.GetResponseStream())
+            try {
+                $buffer = New-Object char[] 4097
+                $n = $reader.ReadBlock($buffer,0,4097)
+                if ($n -lt 4097) {
+                    $body = (-join $buffer[0..($n-1)]) | ConvertFrom-Json
+                    $health = ([int]$response.StatusCode -eq 200 -and $body.status -ceq 'ok' -and $body.service -ceq 'gserver')
+                }
+            } finally { $reader.Dispose() }
+        } finally { $response.Dispose() }
+    } catch { $health = $false }
+    $history = $false
+    $events = @()
+    if ($IncludeTaskHistory) {
+        try {
+            $channel = 'Microsoft-Windows-TaskScheduler/Operational'
+            $log = Get-WinEvent -ListLog $channel -ErrorAction Stop
+            if ($log.IsEnabled) {
+                $records = @(Get-WinEvent -FilterHashtable @{LogName=$channel;Id=@(118,110,100,200);StartTime=$boot.ToLocalTime()} -ErrorAction Stop)
+                foreach ($record in $records) {
+                    $xml = [xml]$record.ToXml()
+                    $data = @{}
+                    foreach ($d in $xml.Event.EventData.Data) { $data[[string]$d.Name] = [string]$d.'#text' }
+                    if ($data['TaskName'] -ceq '\Gserver-F01-Boot') {
+                        $instance = $data['InstanceId']
+                        if (-not $instance) { $instance = $data['TaskInstanceId'] }
+                        $events += @{id=[int]$record.Id;at=$record.TimeCreated.ToUniversalTime().ToString('o');instance=$instance}
+                    }
+                }
+                $history = $true
+            }
+        } catch { $history = $false }
+    }
+    return [ordered]@{
+        schema='gserver.windows-native-observation.v1'
+        boot_id=$boot.ToString('o')
+        observed_at=[DateTime]::UtcNow.ToString('o')
+        probe_mode='windows_native_no_distro_launch'
+        wsl_running=$running
+        health_ok=$health
+        development_tools_present=(@(Get-Process -Name 'Code','Cursor','Codex' -ErrorAction SilentlyContinue).Count -gt 0)
+        history_readable=$history
+        task_events=@($events)
+    }
+}
+if ($ObserveOnly) {
+    if (-not $Distribution) { throw 'DISTRIBUTION_REQUIRED' }
+    Get-F01Observation | ConvertTo-Json -Depth 6 -Compress
+    return
+}
+
 Write-Output '========== GACE_RESULT_BEGIN =========='
 Write-Output 'PROJECT=Gserver'
 Write-Output 'ACTION=F01_WINDOWS_BOOT_READ_ONLY_AUDIT'
