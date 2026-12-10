@@ -14,7 +14,7 @@ def stamp(value):
     return parsed.astimezone(timezone.utc)
 
 
-def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=300, unattended_attested=False):
+def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=300, unattended_attested=False, confirmed_ready=None):
     """Validate independent Windows evidence, never infer other layer acceptance.
 
     The caller must supply actual owner-local evidence and explicit no-intervention
@@ -26,7 +26,7 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
               "windows_health_within_deadline": "NOT_VERIFIED",
               "windows_native_evidence": "NOT_VERIFIED"}
     try:
-        records = (prelaunch, first_ready, independent)
+        records = (prelaunch, first_ready, confirmed_ready, independent)
         if unattended_attested is not True or type(limit_seconds) is not int or limit_seconds <= 0:
             return failed
         if not all(isinstance(row, dict) and row.get("schema") == SCHEMA
@@ -36,16 +36,17 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
         boot = stamp(independent["boot_id"])
         if stamp(before_boot) >= boot or any(stamp(row["boot_id"]) != boot for row in records):
             return failed
-        pre, ready, observed = (stamp(row["observed_at"]) for row in records)
-        if not boot <= pre < ready <= observed:
+        pre, ready, confirmed, observed = (stamp(row["observed_at"]) for row in records)
+        if not boot <= pre < ready < confirmed <= observed:
             return failed
         if (prelaunch.get("phase") != "before_launch" or first_ready.get("phase") != "after_launch"
+                or confirmed_ready.get("phase") != "after_launch"
                 or independent.get("phase") is not None or independent is first_ready):
             return failed
         if prelaunch.get("wsl_running") is not False or prelaunch.get("health_ok") is not False:
             return failed
         if not all(row.get("wsl_running") is True and row.get("health_ok") is True
-                   for row in (first_ready, independent)):
+                   for row in (first_ready, confirmed_ready, independent)):
             return failed
         if independent.get("history_readable") is not True:
             return failed
@@ -69,12 +70,13 @@ def evaluate(before_boot, prelaunch, first_ready, independent, *, limit_seconds=
         if not stamp(launches[0]["at"]) <= starts[0] <= starts[1] <= pre:
             return failed
         if any(e.get("id") in (102, 201) and e.get("instance") == instance
-               and stamp(e["at"]) <= ready for e in events):
+               and stamp(e["at"]) <= confirmed for e in events):
             return failed
-        elapsed = (ready - boot).total_seconds()
+        elapsed = (confirmed - boot).total_seconds()
         return {"windows_autostart_to_wsl": "PASS",
                 "windows_health_within_deadline": "PASS" if elapsed <= limit_seconds else "FAIL",
                 "windows_native_evidence": "PASS" if elapsed <= limit_seconds else "FAIL",
-                "elapsed_seconds": elapsed}
+                "elapsed_seconds": elapsed,
+                "first_health_seconds": (ready - boot).total_seconds()}
     except (KeyError, TypeError, ValueError, OverflowError):
         return failed

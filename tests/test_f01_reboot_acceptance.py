@@ -167,7 +167,8 @@ class F01RebootAcceptanceTests(unittest.TestCase):
             snap["g_drive"]={"host_mount":True,"container_bind":True,"volume_fingerprint":"a"*64}
             snap["core_storage_recovery"].update(owner_storage=True,sqlite_quick_check=True)
             snap["terminal"]={"gserver-terminal-host.service":True,"gserver-terminal-cloudflared.service":True,"terminal_health":True}
-        native={"before_launch":a,"first_ready":b,"independent":c}
+        confirmed=dict(b,observed_at="2026-01-02T00:02:05Z")
+        native={"before_launch":a,"first_ready":b,"confirmed_ready":confirmed,"independent":c}
         with patch.object(reboot,"_run",side_effect=AssertionError("offline must not execute")):
             verdict=reboot.evaluate_full(before,after,native,unattended_attested=True)
             self.assertEqual(verdict["unattended_local_f01"],"PASS")

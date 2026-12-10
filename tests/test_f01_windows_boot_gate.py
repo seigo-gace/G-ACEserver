@@ -6,7 +6,12 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 from f01_windows_boot_gate import evaluate as raw_evaluate, SCHEMA
 
 def evaluate(*args, **kwargs):
-    return raw_evaluate(*args, unattended_attested=True, **kwargs)
+    from datetime import timedelta
+    first = args[2]
+    from f01_windows_boot_gate import stamp
+    confirmed = deepcopy(first)
+    confirmed["observed_at"] = (stamp(first["observed_at"])+timedelta(seconds=5)).isoformat()
+    return raw_evaluate(*args, unattended_attested=True, confirmed_ready=confirmed, **kwargs)
 
 BOOT = "2026-01-02T00:00:00Z"
 OLD = "2026-01-01T00:00:00Z"
@@ -29,7 +34,8 @@ class WindowsBootGateTest(unittest.TestCase):
     def test_valid_windows_only(self):
         result=evaluate(OLD,*fixture())
         self.assertEqual(result["windows_native_evidence"],"PASS")
-        self.assertEqual(result["elapsed_seconds"],120)
+        self.assertEqual(result["elapsed_seconds"],125)
+        self.assertEqual(result["first_health_seconds"],120)
         self.assertNotIn("windows_reboot_recovery",result)
     def test_prior_running_and_ide_and_unknown(self):
         for key,value in (("wsl_running",True),("wsl_running",None),("health_ok",True),("development_tools_present",True)):
@@ -58,6 +64,11 @@ class WindowsBootGateTest(unittest.TestCase):
         self.assertNotEqual(evaluate(OLD,a,b,None)["windows_native_evidence"],"PASS")
         c["health_ok"]=False
         self.assertNotEqual(evaluate(OLD,a,b,c)["windows_native_evidence"],"PASS")
+    def test_missing_second_confirmation_fails(self):
+        a,b,c=fixture()
+        self.assertNotEqual(raw_evaluate(OLD,a,b,c,unattended_attested=True)["windows_native_evidence"],"PASS")
+        same=deepcopy(b)
+        self.assertNotEqual(raw_evaluate(OLD,a,b,c,unattended_attested=True,confirmed_ready=same)["windows_native_evidence"],"PASS")
     def test_task_failure_or_exit_before_ready(self):
         for code in (101, 102, 111, 201, 202, 203):
             a,b,c=fixture()

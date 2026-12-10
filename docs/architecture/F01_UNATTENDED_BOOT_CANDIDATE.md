@@ -79,3 +79,5 @@ wait). That does not prove lock contention caused the observed stall.
 No lock-timeout, config schema, no_sync, database, or disk change is
 applied on speculation. Capture a cold-start lock/I/O trace with owner
 authorization before choosing that separate change.
+
+Windows-native CollectBootEvidence now performs the independent observation before reading the unique same-boot keepalive receipt, rejects ambiguous records, and emits a bundle with two consecutive healthy samples. The offline gate measures the second sample, not a transient first HTTP response. The command must be executed from the installed Windows-native location; no WSL command is invoked. The owner-local baseline and after evidence remain separate.

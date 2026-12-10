@@ -1,6 +1,6 @@
 # Read-only Windows-side F01 boot path audit. No task creation, WSL config, or service changes.
 [CmdletBinding()]
-param([switch]$ObserveOnly,[string]$Distribution,[switch]$IncludeTaskHistory)
+param([switch]$ObserveOnly,[string]$Distribution,[switch]$IncludeTaskHistory,[switch]$CollectBootEvidence)
 $ErrorActionPreference = 'Stop'
 
 # The observer never runs a Linux command. Output is private Windows-local evidence.
@@ -93,6 +93,43 @@ function Get-F01Observation {
         history_readable=$history
         task_events=@($events)
     }
+}
+if ($CollectBootEvidence) {
+    if ($ObserveOnly -or -not $Distribution) { throw 'COLLECT_MODE_REQUIRES_DISTRIBUTION' }
+    # The independent observation always comes FIRST; no distro execution.
+    $IncludeTaskHistory = $true
+    $independent = Get-F01Observation
+    if (-not $independent.history_readable) { throw 'TASK_HISTORY_UNAVAILABLE' }
+    $folder = Join-Path $PSScriptRoot 'evidence'
+    if (-not (Test-Path -LiteralPath $folder -PathType Container) -or
+        ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'BOOT_EVIDENCE_DIRECTORY_UNAVAILABLE'
+    }
+    $candidates = @()
+    $bootTime = [DateTimeOffset]::Parse($independent.boot_id).UtcDateTime
+    foreach ($file in @(Get-ChildItem -LiteralPath $folder -Filter 'boot-attempt-*.jsonl' -File | Where-Object { $_.LastWriteTimeUtc -ge $bootTime })) {
+        if ($file.Length -gt 2MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'UNSAFE_BOOT_EVIDENCE' }
+        $rows = @(Get-Content -LiteralPath $file.FullName -Encoding UTF8 | ForEach-Object { $_ | ConvertFrom-Json })
+        if ($rows.Count -eq 0) { continue }
+        if ($rows[0].boot_id -cne $independent.boot_id) { continue }
+        if (@($rows | Where-Object { $_.boot_id -cne $independent.boot_id }).Count -ne 0) { throw 'MIXED_BOOT_EVIDENCE' }
+        $candidates += ,$rows
+    }
+    if ($candidates.Count -ne 1) { throw 'BOOT_EVIDENCE_NOT_UNIQUE' }
+    $rows = @($candidates[0])
+    if ($rows[0].phase -cne 'before_launch' -or @($rows | Where-Object {$_.phase -ceq 'before_launch'}).Count -ne 1) { throw 'PRELAUNCH_EVIDENCE_INVALID' }
+    $previous = $null
+    $first = $null
+    $confirmed = $null
+    foreach ($sample in $rows | Select-Object -Skip 1) {
+        if ($sample.phase -ceq 'after_launch' -and $sample.wsl_running -eq $true -and $sample.health_ok -eq $true) {
+            if ($null -ne $previous) { $first = $previous; $confirmed = $sample; break }
+            $previous = $sample
+        } else { $previous = $null }
+    }
+    if ($null -eq $first -or $null -eq $confirmed) { throw 'STABLE_WINDOWS_HEALTH_NOT_OBSERVED' }
+    [ordered]@{before_launch=$rows[0];first_ready=$first;confirmed_ready=$confirmed;independent=$independent} | ConvertTo-Json -Depth 8 -Compress
+    return
 }
 if ($ObserveOnly) {
     if (-not $Distribution) { throw 'DISTRIBUTION_REQUIRED' }

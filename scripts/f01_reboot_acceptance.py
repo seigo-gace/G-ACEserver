@@ -389,7 +389,8 @@ def evaluate_full(before, after, native, *, unattended_attested=False, limit_sec
         local = compare(before, after)
         windows = evaluate_windows(before["windows_boot_id"], native["before_launch"],
                                    native["first_ready"], native["independent"],
-                                   unattended_attested=unattended_attested, limit_seconds=limit_seconds)
+                                   unattended_attested=unattended_attested, limit_seconds=limit_seconds,
+                                   confirmed_ready=native["confirmed_ready"])
         after_time = evidence_time(after["captured_at_utc"])
         boot = evidence_time(after["windows_boot_id"])
         independent = evidence_time(native["independent"]["observed_at"])
