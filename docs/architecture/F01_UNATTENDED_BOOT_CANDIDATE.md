@@ -81,3 +81,5 @@ applied on speculation. Capture a cold-start lock/I/O trace with owner
 authorization before choosing that separate change.
 
 Windows-native CollectBootEvidence now performs the independent observation before reading the unique same-boot keepalive receipt, rejects ambiguous records, and emits a bundle with two consecutive healthy samples. The offline gate measures the second sample, not a transient first HTTP response. The command must be executed from the installed Windows-native location; no WSL command is invoked. The owner-local baseline and after evidence remain separate.
+
+The engine script --plan-bolt-timeout is a non-installing candidate generator. It validates both the original TOML semantic difference and the containerd CLI's migrated effective difference; only the proposed lock timeout (30s initial review value) and required metadata plugin may differ. Conflicts, imported config and custom daemon invocation are rejected. It uses a private temporary file, does not write /etc, and does not restart anything. A validated plan is not a measured cold-boot improvement; approval and cold-start lock/I/O observation remain mandatory.

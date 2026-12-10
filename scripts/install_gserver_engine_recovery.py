@@ -8,6 +8,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import copy
+import re
+import tomllib
 
 ROOT = Path("/etc/systemd/system")
 NAME = "zz-gserver-boot-recovery.conf"
@@ -178,14 +181,134 @@ def apply(root=ROOT, runner=run):
         raise
 
 
+
+BOLT_TIMEOUT_KEY = "io.containerd.timeout.bolt.open"
+BOLT_PLUGIN = "io.containerd.metadata.v1.bolt"
+CONFIG = Path("/etc/containerd/config.toml")
+
+
+def bolt_candidate(original, seconds=30):
+    """Produce a minimal text diff, not an install. Reject ambiguous TOML."""
+    if type(seconds) is not int or not 10 <= seconds <= 60:
+        raise PolicyError("BOLT_TIMEOUT_OUTSIDE_REVIEW_RANGE")
+    try:
+        before = tomllib.loads(original)
+    except (ValueError, TypeError) as exc:
+        raise PolicyError("CONFIG_PARSE_FAILED") from exc
+    if before.get("imports"):
+        raise PolicyError("IMPORTED_CONFIG_REVIEW_REQUIRED")
+    required = before.get("required_plugins", [])
+    timeouts = before.get("timeouts", {})
+    if (not isinstance(required, list) or any(not isinstance(v,str) for v in required)
+            or not isinstance(timeouts,dict)):
+        raise PolicyError("CONFIG_SHAPE_UNSUPPORTED")
+    current = timeouts.get(BOLT_TIMEOUT_KEY)
+    if current not in (None,"0s","0","0ms",f"{seconds}s"):
+        raise PolicyError("EXISTING_BOLT_TIMEOUT_REVIEW_REQUIRED")
+    expected = copy.deepcopy(before)
+    required_new = list(required)
+    if BOLT_PLUGIN not in required_new:
+        required_new.append(BOLT_PLUGIN)
+    expected["required_plugins"] = required_new
+    expected.setdefault("timeouts",{})[BOLT_TIMEOUT_KEY] = f"{seconds}s"
+    if expected == before:
+        return original
+    result = original
+    # Only modify a canonical single-line root key. For absent keys insert
+    # before any table; the semantic comparison below rejects ambiguous edits.
+    if required != required_new:
+        line = "required_plugins = " + json.dumps(required_new)
+        if "required_plugins" in before:
+            pattern = r"(?m)^[ \t]*required_plugins[ \t]*=[ \t]*\[[^\r\n]*\][ \t]*(?:#[^\r\n]*)?$"
+            result, n = re.subn(pattern, lambda _:line, result)
+            if n != 1:
+                raise PolicyError("REQUIRED_PLUGIN_FORMAT_REVIEW_REQUIRED")
+        else:
+            first_table = re.search(r"(?m)^[ \t]*\[", result)
+            position = first_table.start() if first_table else len(result)
+            prefix = result[:position]
+            result = prefix + ("" if not prefix or prefix.endswith("\n") else "\n") + line + "\n" + result[position:]
+    if current != f"{seconds}s":
+        line = json.dumps(BOLT_TIMEOUT_KEY) + " = " + json.dumps(f"{seconds}s")
+        if current is not None:
+            pattern = r'(?m)^[ \t]*["\']io\.containerd\.timeout\.bolt\.open["\'][ \t]*=[^\r\n]+$'
+            result,n = re.subn(pattern,lambda _:line,result)
+            if n != 1:
+                raise PolicyError("BOLT_TIMEOUT_FORMAT_REVIEW_REQUIRED")
+        elif "timeouts" in before:
+            matches = list(re.finditer(r"(?m)^[ \t]*\[timeouts\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|$)",result))
+            if len(matches) != 1:
+                raise PolicyError("TIMEOUT_TABLE_FORMAT_REVIEW_REQUIRED")
+            position = matches[0].end()
+            result = result[:position] + ("" if result[:position].endswith("\n") else "\n") + line + "\n" + result[position:]
+        else:
+            result = result.rstrip("\n") + "\n\n[timeouts]\n" + line + "\n"
+    try:
+        if tomllib.loads(result) != expected:
+            raise PolicyError("UNEXPECTED_CONFIG_SEMANTIC_CHANGE")
+    except ValueError as exc:
+        raise PolicyError("CANDIDATE_PARSE_FAILED") from exc
+    return result
+
+
+def validate_effective_bolt_diff(before, after, seconds=30):
+    """Compare containerd's own migrated/effective config, not just TOML text."""
+    try:
+        expected = copy.deepcopy(tomllib.loads(before))
+        actual = tomllib.loads(after)
+        required = expected.setdefault("required_plugins",[])
+        if BOLT_PLUGIN not in required:
+            required.append(BOLT_PLUGIN)
+        expected.setdefault("timeouts",{})[BOLT_TIMEOUT_KEY] = f"{seconds}s"
+        if expected != actual:
+            raise PolicyError("EFFECTIVE_CONFIG_CHANGED_BEYOND_TWO_KEYS")
+    except (ValueError,TypeError,AttributeError) as exc:
+        raise PolicyError("EFFECTIVE_CONFIG_INVALID") from exc
+    return True
+
+
+def plan_bolt_timeout(path=CONFIG, seconds=30):
+    """No live config write, no daemon start, no db open. Temporary candidate only."""
+    if path.is_symlink():
+        raise PolicyError("CONFIG_SYMLINK_REVIEW_REQUIRED")
+    if path.exists():
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 1024*1024:
+            raise PolicyError("CONFIG_NOT_SAFE_REGULAR_FILE")
+        original = path.read_text()
+    else:
+        original = ""
+    # A custom daemon command may not actually use the default path.
+    unit = run("systemctl","show","containerd.service","-p","ExecStart","--value")
+    if "argv[]=/usr/bin/containerd ;" not in unit:
+        raise PolicyError("CUSTOM_CONTAINERD_EXECSTART_REVIEW_REQUIRED")
+    candidate = bolt_candidate(original,seconds)
+    with tempfile.TemporaryDirectory(prefix="gserver-bolt-plan-") as tmp:
+        target = Path(tmp)/"config.toml"
+        target.write_text(candidate)
+        os.chmod(target,0o600)
+        before = run("/usr/bin/containerd","config","dump")
+        after = run("/usr/bin/containerd","--config",str(target),"config","dump")
+        validate_effective_bolt_diff(before,after,seconds)
+    return {"candidate_validated":True,"proposed_bolt_lock_timeout_seconds":seconds,
+            "required_metadata_plugin":True,"effective_diff_only_two_keys":True,
+            "live_config_changed":False,"services_restarted":False,
+            "cold_boot_cause_proven":False,"runtime_acceptance":"NOT_VERIFIED"}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="owner-local privileged application; otherwise audit only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="owner-local privileged application; otherwise audit only")
+    mode.add_argument("--plan-bolt-timeout", action="store_true", help="validate temporary config candidate only, never install")
+    parser.add_argument("--bolt-timeout-seconds", type=int, default=30)
     args = parser.parse_args(argv)
     try:
         if "microsoft" not in Path("/proc/sys/kernel/osrelease").read_text().lower():
             raise PolicyError("NOT_WSL")
-        if args.apply:
+        if args.plan_bolt_timeout:
+            result = plan_bolt_timeout(seconds=args.bolt_timeout_seconds)
+        elif args.apply:
             if os.geteuid() != 0:
                 raise PolicyError("OWNER_ROOT_AUTH_REQUIRED")
             for path in ("/usr/bin/ctr", "/usr/bin/timeout", "/bin/bash", "/usr/bin/grep"):

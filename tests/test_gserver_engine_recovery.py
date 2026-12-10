@@ -70,6 +70,29 @@ class EngineRecoveryPolicyTests(unittest.TestCase):
         self.assertEqual(old.read_text(), "[Service]\nTimeoutStartSec=300s\n")
         self.assertFalse((p / boot.NAME).exists())
 
+    def test_bolt_candidate_changes_only_exact_keys(self):
+        import tomllib
+        before='version = 4\nrequired_plugins = ["existing"]\n[timeouts]\n"other" = "7s"\n[plugins."some.plugin"]\nno_sync = false\n'
+        after=boot.bolt_candidate(before)
+        v=tomllib.loads(after)
+        self.assertEqual(v["required_plugins"],["existing",boot.BOLT_PLUGIN])
+        self.assertEqual(v["timeouts"],{"other":"7s",boot.BOLT_TIMEOUT_KEY:"30s"})
+        self.assertFalse(v["plugins"]["some.plugin"]["no_sync"])
+        self.assertTrue(boot.validate_effective_bolt_diff(before,after))
+        self.assertEqual(boot.bolt_candidate(after),after)
+        self.assertTrue(boot.validate_effective_bolt_diff("",boot.bolt_candidate("")))
+
+    def test_bolt_plan_rejects_conflicts_and_extra_effective_change(self):
+        for old in ('imports = ["other.toml"]\n',
+                    '[timeouts]\n"io.containerd.timeout.bolt.open" = "90s"\n',
+                    'required_plugins = [\n "one"\n]\n'):
+            with self.assertRaises(boot.PolicyError):
+                boot.bolt_candidate(old)
+        before='version = 4\n'
+        after=boot.bolt_candidate(before).replace("version = 4","version = 3")
+        with self.assertRaisesRegex(boot.PolicyError,"EFFECTIVE_CONFIG_CHANGED_BEYOND_TWO_KEYS"):
+            boot.validate_effective_bolt_diff(before,after)
+
     def test_docker_has_actual_containerd_rpc_probe_no_db_operations(self):
         policy = boot.POLICIES["docker.service"].decode()
         self.assertIn("ctr --address /run/containerd/containerd.sock version", policy)
