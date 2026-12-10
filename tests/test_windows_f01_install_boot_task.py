@@ -22,3 +22,9 @@ class BootTaskInstallerContract(unittest.TestCase):
         self.assertIn("OWNER_REVIEW_REQUIRED_FOR_PARTIAL_TASK",BODY)
         self.assertIn("Unregister-ScheduledTask -TaskName $name",BODY)
         self.assertIn("[string]$candidate.State -ne 'Running'",BODY)
+
+    def test_history_after_disabled_registration_and_before_enable(self):
+        self.assertLess(BODY.index("TASK_READBACK_MISMATCH"),BODY.index("/e:true"))
+        self.assertLess(BODY.index("/e:true"),BODY.index("Enable-ScheduledTask"))
+        self.assertIn("TASK_HISTORY_READBACK_FAILED",BODY)
+        self.assertIn("TASK_HISTORY_ROLLBACK_REVIEW_REQUIRED",BODY)

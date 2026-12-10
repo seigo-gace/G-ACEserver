@@ -47,7 +47,6 @@ foreach ($file in $sourceNames) {
 } | ConvertTo-Json -Compress
 if (-not $Apply) { return }
 if (-not $admin) { throw 'OWNER_ELEVATION_REQUIRED' }
-if (-not $channel.IsEnabled) { throw 'TASK_HISTORY_APPROVAL_AND_ENABLE_REQUIRED' }
 if ($policy -eq 'Restricted' -or $policy -eq 'Undefined') { throw 'EXISTING_EXECUTION_POLICY_BLOCKS_SCRIPT' }
 # Never use SYSTEM or another user's SID, or assume S4U has the required access.
 # Windows Task Scheduler stores the credential; it is not logged or written here.
@@ -61,6 +60,7 @@ $credentialSid = Resolve-AccountSid $credential.UserName
 if ($credentialSid.Value -cne $identity.User.Value) { throw 'OWNER_CREDENTIAL_MISMATCH' }
 $created = $false
 $registered = $false
+$historyEnabledHere = $false
 try {
     New-Item -ItemType Directory -Path $root -ErrorAction Stop | Out-Null
     $created = $true
@@ -102,6 +102,15 @@ try {
         $task.Settings.RestartCount -ne 999 -or $task.Settings.RestartInterval -ne 'PT1M' -or $task.Actions[0].WorkingDirectory -cne $root) {
         throw 'TASK_READBACK_MISMATCH'
     }
+    # Enable history only after successful credential-backed disabled registration.
+    # This is standard Windows administration, not a security policy bypass.
+    if (-not (Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational').IsEnabled) {
+        $eventUtility = Join-Path $env:SystemRoot 'System32\wevtutil.exe'
+        & $eventUtility sl 'Microsoft-Windows-TaskScheduler/Operational' /e:true
+        if ($LASTEXITCODE -ne 0) { throw 'TASK_HISTORY_ENABLE_FAILED' }
+        $historyEnabledHere = $true
+        if (-not (Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational').IsEnabled) { throw 'TASK_HISTORY_READBACK_FAILED' }
+    }
     # Enable only after reading back the disabled task's full contract.
     Enable-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop | Out-Null
     $enabled = Get-ScheduledTask -TaskName $name -TaskPath '\'
@@ -139,6 +148,18 @@ try {
             }
             if (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 0) { Remove-Item -LiteralPath $root }
         }
+    }
+    # Preserve the audit channel if registration remains ambiguous or enabled.
+    if ($historyEnabledHere -and -not $registered) {
+        try {
+            $remaining = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -ceq $name })
+            if ($remaining.Count -eq 0) {
+                & (Join-Path $env:SystemRoot 'System32\wevtutil.exe') sl 'Microsoft-Windows-TaskScheduler/Operational' /e:false
+                if ($LASTEXITCODE -ne 0 -or (Get-WinEvent -ListLog 'Microsoft-Windows-TaskScheduler/Operational').IsEnabled) {
+                    Write-Warning 'TASK_HISTORY_ROLLBACK_REVIEW_REQUIRED'
+                }
+            }
+        } catch { Write-Warning 'TASK_HISTORY_ROLLBACK_REVIEW_REQUIRED' }
     }
     throw
 }
