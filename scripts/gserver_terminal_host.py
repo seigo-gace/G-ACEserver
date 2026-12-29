@@ -234,6 +234,9 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
             if self.path != HEALTH_PATH:
                 self.send_json(404, {"ok": False, "error": "NOT_FOUND"})
                 return
+            if accepted_runtime is not None and not accepted_runtime.is_ready():
+                self.send_json(503, {"ok": False, "error": "GSERVER_RESULT_PUBLISHER_UNAVAILABLE"})
+                return
             self.send_json(200, {"ok": True, "service": "gserver-terminal-host"})
 
         def do_POST(self):
@@ -319,6 +322,7 @@ def make_handler(*, contract, request_key, result_key, result_endpoint, root,
                 status = 503 if code in {
                     "GSERVER_HOST_NOT_ADMITTED", "GSERVER_RESULT_SINK_UNAVAILABLE",
                     "GSERVER_EXECUTION_OUTCOME_UNKNOWN",
+                    "GSERVER_RESULT_PUBLISHER_UNAVAILABLE",
                 } else 429 if code == "GSERVER_COMMAND_BUSY" else 409 if code == "GSERVER_REQUEST_REPLAY_CONFLICT" else 422
                 failure(status, code)
             except Exception as exc:
@@ -363,7 +367,15 @@ def main():
         raise SystemExit("SERVER_CORE_ACCEPTANCE_CONTRACT_UNAVAILABLE") from exc
     publisher = AcceptedResultPublisher(state / "results", lambda record: send_result(
         record, endpoint=args.result_endpoint, delivery_key=result_key))
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(
+    class OwnerCheckedHTTPServer(ThreadingHTTPServer):
+        def service_actions(self):
+            super().service_actions()
+            if publisher.seal_for_recovery_if_idle():
+                # Existing systemd Restart=on-failure owns recovery; never exit
+                # while this process has an active accepted execution.
+                raise HostBoundaryError("GSERVER_RESULT_PUBLISHER_RECOVERY_REQUIRED")
+
+    server = OwnerCheckedHTTPServer((args.host, args.port), make_handler(
         contract=contract, request_key=request_key, result_key=result_key,
         result_endpoint=args.result_endpoint, root=DEFAULT_ROOT,
         result_dir=state / "results", lock_path=state / "writer.lock",

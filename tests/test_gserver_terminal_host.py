@@ -84,6 +84,31 @@ class TerminalHostTests(unittest.TestCase):
         response = connection.getresponse()
         return response.status, json.loads(response.read())
 
+    def test_accepted_health_reports_local_result_owner_readiness(self):
+        class Runtime:
+            ready = False
+
+            def is_ready(self):
+                return self.ready
+
+        runtime = Runtime()
+        endpoint, _ = self.result_server()
+        port = self.host_server(lambda *a, **k: None, endpoint,
+                                accepted_runtime=runtime)
+        for ready, expected in ((False, 503), (True, 200)):
+            runtime.ready = ready
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                connection.request("GET", terminal.HEALTH_PATH)
+                response = connection.getresponse()
+                body = json.loads(response.read())
+                self.assertEqual(response.status, expected)
+                self.assertIs(body["ok"], ready)
+                if not ready:
+                    self.assertEqual(body["error"], "GSERVER_RESULT_PUBLISHER_UNAVAILABLE")
+            finally:
+                connection.close()
+
     def test_result_sender_uses_fixed_route_destination_and_hmac(self):
         endpoint, received = self.result_server()
         record = {"schema": "gace.servercore-bounded-result.record/v1",
